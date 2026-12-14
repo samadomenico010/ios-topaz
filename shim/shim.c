@@ -529,13 +529,11 @@ void shim_main(uint64_t dtb)
 	con_str("LOADER", why);
 	con_skip();
 
-	/* No payload: probe the internal UFS while the MMU is still off. */
-	stage = "ufs";
-	test_ufs();
-	con_skip();
-	/* Keep the probe results on screen (later tests clear it); reset after 3 min. */
-	con_str("UFS", "probe done, reset in ~3 min");
-	delay_ms(180000);
+	/* SLA: eMMC, no UFS host at the topaz address. Skip the probe (it hung the
+	 * first run) and just hold the console so the framebuffer can be inspected. */
+	stage = "idle";
+	con_str("SLA", "no UFS on eMMC - holding console");
+	delay_ms(60000);
 	reset(20);
 
 	stage = "fill off";
