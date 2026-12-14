@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build the shim and wrap it in a boot.img v4: the topaz (Xiaomi) ABL ignores
-# v1/v2 images. The DTB and the vendor ramdisk come from vendor_boot of the
-# active slot; loader.c finds our payload behind the vendor ramdisk.
+# Build the shim and wrap it in a legacy (v0/v1) boot.img for the SLA-L02 aboot.
+# The DTB and the vendor ramdisk come from vendor_boot of the active slot;
+# loader.c finds our payload behind the vendor ramdisk.
 set -euo pipefail
 cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
@@ -33,8 +33,13 @@ if [ -n "${1:-}" ]; then
 else
 	(cd out && rm -rf rd && mkdir rd && cd rd && find . | cpio -o -H newc --quiet | gzip -9 > ../ramdisk.bin)
 fi
-${MKBOOTIMG:-python3 /home/makr/work/topaz/mkbootimg_src/mkbootimg.py} --header_version 4 --kernel out/Image --ramdisk out/ramdisk.bin \
-	--os_version 13.0.0 --os_patch_level 2025-01 \
+# SLA-L02: legacy boot-image header with the parameters from BoardConfig.mk
+# (base 0x80000000, page 2048, kernel offset 0x8000, ramdisk offset 0x01000000,
+#  tags offset 0x00000100) -- the 2017 aboot rejects v4 images.
+MKBOOTIMG="${MKBOOTIMG:-python3 /media/domy/File/hackios-sla/repos/lk2nd/lk2nd/scripts/mkbootimg}"
+$MKBOOTIMG --header_version 0 --base 0x80000000 --pagesize 2048 \
+	--kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
+	--kernel out/Image --ramdisk out/ramdisk.bin \
 	--cmdline "console=null" -o out/shim-boot.img
 # Host render of the console layout.
 gcc -O1 -Wall -o out/host_test console.c host_test.c && ./out/host_test

@@ -12,14 +12,18 @@
 #include "loader.h"
 #include "ufs.h"
 
-#define IMEM_RESTART_REASON	0x0c12565cUL	/* qcom,msm-imem@c125000 restart_reason@65c */
+#define IMEM_RESTART_REASON	0x0860065cUL	/* SLA: qcom,msm-imem@8600000 restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
 #define PSHOLD			0x0440b000UL
 
-#define GICD_BASE		0x0f200000UL
-#define GICR_BASE		0x0f300000UL
-#define GICR_SIZE		0x100000UL
-#define GICR_PE_SIZE		0x20000UL
+/* SLA: GICv2 (qcom,msm-qgic2) at 0xb000000, GICC at 0xb002000. The GICR
+ * defines below are topaz-GICv3 leftovers, kept only so the file still builds;
+ * GICv2 MMIO setup still needs implementing. */
+#define GICD_BASE		0x0b000000UL
+#define GICC_BASE		0x0b002000UL
+#define GICR_BASE		0x0f300000UL	/* unused on SLA */
+#define GICR_SIZE		0x100000UL	/* unused on SLA */
+#define GICR_PE_SIZE		0x20000UL	/* unused on SLA */
 #define GICR_TYPER		0x08
 #define GICR_WAKER		0x14
 #define GICR_SGI		0x10000
@@ -45,7 +49,7 @@
 #define PSCI_SYSTEM_RESET2	0xc4000012UL
 #define SMCCC_VERSION		0x80000000UL
 
-#define NR_CPUS			8
+#define NR_CPUS			4	/* SLA: 4x Cortex-A53, single cluster */
 
 #define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
 #define wsr(r, v) __asm__ volatile("msr " r ", %0" : : "r"((uint64_t)(v)))
@@ -59,8 +63,8 @@ static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 extern char secondary_entry[];
 
 static const char *stage;	/* set at runtime: no absolute pointers in data */
-/* topaz: CPU0-3 (A53) at MPIDR 0x0-0x3, CPU4-7 (A73) at 0x100-0x103 */
-static inline uint64_t cpu_mpidr(int i) { return (uint64_t)(i >> 2) << 8 | (i & 3); }
+/* SLA: single A53 cluster, CPU0-3 at MPIDR 0x0-0x3 (no 0x100 gold cluster) */
+static inline uint64_t cpu_mpidr(int i) { return (uint64_t)i; }
 
 static volatile uint64_t sec_mpidr[NR_CPUS];
 static volatile uint64_t sec_probe[4];	/* CPU1 redistributor write test */
@@ -514,18 +518,11 @@ void shim_main(uint64_t dtb)
 	con_hex2("MMFR0", "lo=", (uint32_t)mmfr0, "tg16=", (mmfr0 >> 20) & 0xf);
 	con_hex2("MIDR", "el1=", (uint32_t)rsr("midr_el1"), "mpidr=", (uint32_t)rsr("mpidr_el1"));
 	if (((mmfr0 >> 20) & 0xf) == 0) {
-		con_str("SILVER", "no 16K granule: handing off to gold CPU 0x100");
+		/* SLA has no gold cluster to hand off to; all 4 A53s are identical.
+		 * Report the missing 16K granule and continue so the console shows
+		 * the real failure point instead of a bogus CPU_ON(0x100). */
+		con_str("SLA", "no 16K granule on A53 - XNU 16K port may not boot");
 		con_skip();
-		silver_ticks = speed_ticks();
-		gold_dtb = dtb;
-		__asm__ volatile("dsb sy" ::: "memory");
-		int64_t r = smc(PSCI_CPU_ON, 0x100, (uintptr_t)secondary_entry, 4);
-		if (r == 0) {
-			for (;;)	/* parked with DAIF masked (start.S) */
-				__asm__ volatile("wfi");
-		}
-		gold_dtb = 0;
-		con_hex("CPU_ON", (uint64_t)r);
 	}
 	con_skip();
 	const char *why = loader_boot(dtb);
