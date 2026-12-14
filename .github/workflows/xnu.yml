@@ -1,3 +1,4 @@
+# SLA-L02 bring-up: baseline build of xnu-8796 (patch set unchanged).
 name: xnu
 
 on:
