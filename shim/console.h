@@ -4,7 +4,7 @@
 #define FB_BASE		0x90000000UL	/* SLA: reserved-memory splash_region, 20 MiB */
 #define FB_W		720
 #define FB_H		1280
-#define FB_STRIDE	(FB_W * 4)	/* a8r8g8b8, matches mainline simplefb */
+#define FB_STRIDE	2944	/* SLA mdssfb: sysfs stride=2944 (720*4 + 64 pad), 32bpp */
 
 #define RED	0xffff0000U
 #define BLUE	0xff0000a0U

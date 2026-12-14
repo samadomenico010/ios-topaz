@@ -38,7 +38,8 @@ GICC, GICC_SIZE = 0x0b002000, 0x1000
 # SLA splash_region: base 0x90000000, 20 MiB, continuous splash, 720x1280x32.
 FB, FB_SIZE = 0x90000000, 0x1400000
 SLA_ECID = 0x534c410000000001  # 'SLA' + 1, synthetic (never the real ECID)
-FB_W, FB_H, FB_STRIDE = 720, 1280, 720 * 4
+# SLA sysfs: bits_per_pixel=32, stride=2944, virtual_size=720,2560 (double buffer).
+FB_W, FB_H, FB_STRIDE = 720, 1280, 2944
 # Internal UFS host (ufshc@4804000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x04804000, 0x3000
 TIMEBASE = 19200000
