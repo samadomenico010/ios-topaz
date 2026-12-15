@@ -1,27 +1,35 @@
 /*
- * Minimal text console on the ABL splash framebuffer. With the MMU off
- * every access is Device memory, so stay aligned (-mstrict-align).
+ * Minimal text console on the SLA continuous-splash framebuffer.
+ * The panel link is 24bpp (qcom,mdss-dsi-bpp = 0x18): packed RGB888,
+ * 720*3 = 2160-byte stride, 720x1280. MMU off -> aligned byte writes.
  */
 #include "console.h"
 #include "font.h"
 
-#define SCALE		3
+#define SCALE		2
 #define CH_W		(8 * SCALE)
 #define CH_H		(16 * SCALE)
-#define MARGIN		24
+#define MARGIN		16
 #define LABEL_COLS	8
 
-volatile uint32_t *con_fb = (volatile uint32_t *)FB_BASE;
+volatile uint8_t *con_fb = (volatile uint8_t *)FB_BASE;
 static uint32_t con_bg;
 static int row;
 
+/* Memory order B,G,R for 24bpp (little-endian 0x00RRGGBB). */
+static inline void putpix(int x, int y, uint32_t c)
+{
+	volatile uint8_t *p = con_fb + y * FB_STRIDE + x * 3;
+	p[0] = (uint8_t)c;
+	p[1] = (uint8_t)(c >> 8);
+	p[2] = (uint8_t)(c >> 16);
+}
+
 void con_clear(uint32_t bg)
 {
-	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+	for (int y = 0; y < FB_H; y++)
 		for (int x = 0; x < FB_W; x++)
-			line[x] = bg;
-	}
+			putpix(x, y, bg);
 	con_bg = bg;
 	row = 0;
 }
@@ -37,12 +45,9 @@ static void put_char(int col, char ch, uint32_t fg)
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
-			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
-						       + x0 + gx * SCALE;
+			for (int sy = 0; sy < SCALE; sy++)
 				for (int sx = 0; sx < SCALE; sx++)
-					p[sx] = c;
-			}
+					putpix(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, c);
 		}
 }
 

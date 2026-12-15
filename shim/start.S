@@ -20,7 +20,15 @@ _head:
 	.globl _start
 _start:
 	msr	daifset, #0xf
-	mov	x19, x0			/* DTB pointer from ABL */
+	mov	x19, x0			/* DTB pointer from bootloader */
+	/* lk2nd may hand over with MMU/caches enabled, unlike topaz's ABL.
+	 * Force 1:1 physical addressing before any framebuffer writes. */
+	mrs	x0, sctlr_el1
+	bic	x0, x0, #(1 << 0)	/* M: MMU */
+	bic	x0, x0, #(1 << 2)	/* C: D-cache */
+	bic	x0, x0, #(1 << 12)	/* I: I-cache */
+	msr	sctlr_el1, x0
+	isb
 	msr	spsel, #1
 	adr	x1, _stack_top
 	mov	sp, x1
