@@ -56,7 +56,8 @@ jobs:
           # SLA/MSM8917 is ARMv8.0 Cortex-A53: keep the SWEET libfirehose fix
           # from ios-sweet AND force -mcpu=cortex-a53 (clang's apple-m1 default
           # emits LSE/LDAPR that A53 cannot execute).
-          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
+          # Build ONLY arm64: -mcpu=cortex-a53 is invalid for x86_64/arm64e.
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
           grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
           ls dxb/patches
 
