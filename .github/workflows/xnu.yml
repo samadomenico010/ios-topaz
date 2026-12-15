@@ -31,6 +31,9 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
+  # SLA/MSM8917 Cortex-A53 has no 16K granule (MMFR0.tg16=0). topaz patches
+  # 0140/0142 build SWEET with 4 KiB pages when TOPAZ_4K=1 is set.
+  TOPAZ_4K: "1"
 
 jobs:
   build:
