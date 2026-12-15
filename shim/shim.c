@@ -14,7 +14,7 @@
 
 #define IMEM_RESTART_REASON	0x0860065cUL	/* SLA: qcom,msm-imem@8600000 restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
-#define PSHOLD			0x0440b000UL
+#define PSHOLD			0x004ab000UL	/* SLA: qcom,pshold@4ab000 (topaz used 0x0440b000) */
 
 /* SLA: GICv2 (qcom,msm-qgic2) at 0xb000000, GICC at 0xb002000. The GICR
  * defines below are topaz-GICv3 leftovers, kept only so the file still builds;
@@ -115,8 +115,10 @@ static void __attribute__((noreturn)) reset(unsigned after_s)
 	delay_ms(after_s * 1000);
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
+	wr32(PSHOLD, 0);			/* SLA pshold@4ab000 */
+	__asm__ volatile("dsb sy" ::: "memory");
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
-	wr32(PSHOLD, 0);
+	smc(PSCI_SYSTEM_RESET2, 0, 0, 0);
 	for (;;)
 		__asm__ volatile("wfe");
 }

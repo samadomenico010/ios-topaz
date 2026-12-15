@@ -16,13 +16,13 @@ volatile uint8_t *con_fb = (volatile uint8_t *)FB_BASE;
 static uint32_t con_bg;
 static int row;
 
-/* Memory order B,G,R for 24bpp (little-endian 0x00RRGGBB). */
+/* SLA splash is RGB-ordered in memory: red appeared light blue with BGR. */
 static inline void putpix(int x, int y, uint32_t c)
 {
 	volatile uint8_t *p = con_fb + y * FB_STRIDE + x * 3;
-	p[0] = (uint8_t)c;
-	p[1] = (uint8_t)(c >> 8);
-	p[2] = (uint8_t)(c >> 16);
+	p[0] = (uint8_t)(c >> 16);	/* R */
+	p[1] = (uint8_t)(c >> 8);	/* G */
+	p[2] = (uint8_t)c;		/* B */
 }
 
 void con_clear(uint32_t bg)
