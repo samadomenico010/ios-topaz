@@ -88,7 +88,15 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          bash build.sh 2>&1 | tee build.log
+          # SLA: blacktop only warns on a failed patch; fail the job instead.
+          for n in 0010 0012 0140 0141 0142 0143; do
+            if grep -q "Skipping patch .*${n}-" build.log; then
+              echo "::error::critical patch ${n} was skipped"
+              exit 1
+            fi
+          done
 
       - name: Package build tree for local compiles
         if: always()
@@ -132,6 +140,25 @@ jobs:
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          # SLA A53 has no 16K granule: require the TOPAZ_4K compact VA.
+          python3 - <<'PY'
+          import glob, struct, sys
+          for f in glob.glob('out/kernel.*'):
+              d = open(f, 'rb').read(64)
+              if struct.unpack_from('<I', d, 0)[0] != 0xfeedfacf:
+                  continue
+              n, = struct.unpack_from('<I', d, 16)
+              off = 32
+              for _ in range(n):
+                  cmd, size = struct.unpack_from('<II', d, off)
+                  if cmd == 0x19 and d[off+8:off+14] == b'__TEXT':
+                      va, = struct.unpack_from('<Q', d, off+24)
+                      print(f'{f}: __TEXT vmaddr=0x{va:016x}')
+                      if va != 0xfffffff007004000:
+                          sys.exit('SLA requires the 4K compact VA 0xfffffff007004000')
+                      break
+                  off += size
+          PY
 
       - uses: actions/upload-artifact@v4
         if: always()
