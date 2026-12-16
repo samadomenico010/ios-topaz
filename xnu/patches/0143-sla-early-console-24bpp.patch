@@ -1,0 +1,106 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9fd1cb9..7cd61d1 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -516,7 +516,7 @@ LEXT(start_first_cpu)
+ #if defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+ #if defined(TOPAZ_4K)
+-	MOV64	x0, (0x5c000000 + 2368 * 4320)	/* topaz splash framebuffer */
++	MOV64	x0, (0x90000000 + 2368 * 4320)	/* topaz splash framebuffer */
+ #else
+ 	MOV64	x0, (0x9c000000 + 2368 * 4320)
+ #endif
+@@ -684,12 +684,12 @@ Lkernelcache_base_found:
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ 	/*
+-	 * topaz splash framebuffer (0x5c000000, 1080x2400x4 = 10 MB) VA=PA as
++	 * topaz splash framebuffer (0x90000000, 1080x2400x4 = 10 MB) VA=PA as
+ 	 * Normal-NC: six 2 MB blocks in an L2 table of its own (L1 index 1;
+ 	 * RAM is at 0x140000000), for the early screen console.
+ 	 */
+ 	add		x2, x2, PGBYTES
+-	MOV64	x10, 0x5c000000
++	MOV64	x10, 0x90000000
+ 	create_l1_table_entry x10, x1, x2, x11, x12, x13
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9429767..49f6ca2 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -12,20 +12,21 @@
+ #include <kern/misc_protos.h>
+ 
+ #if defined(TOPAZ_4K)
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
++static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x90000000;  /* SLA splash, 24bpp */
+ #else
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
++static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x9c000000;
+ #endif
+ #define EARLY_FB early_fb
+-#define EARLY_WIDTH 1080u
+-#define EARLY_HEIGHT 2400u
+-#define EARLY_STRIDE (4320u / 4)
++#define EARLY_WIDTH 720u
++#define EARLY_HEIGHT 1280u
++#define EARLY_STRIDE (720u * 3)
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+ #define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
+ #define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
+ 
++#define early_pixel(line, x, c) do { volatile uint8_t *_p = (line) + (x)*3; _p[0]=(uint8_t)((c)>>16); _p[1]=(uint8_t)((c)>>8); _p[2]=(uint8_t)(c); } while (0)
+ extern unsigned char iso_font[256 * 16];
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+@@ -36,9 +37,9 @@ static void
+ sweet_early_clear_row(void)
+ {
+ 	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+-		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
++		volatile uint8_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
+ 		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
+-			line[x] = 0xff000000u;
++			early_pixel(line, x, 0xff000000u);
+ 		}
+ 	}
+ }
+@@ -68,13 +69,13 @@ sweet_early_putc(char c)
+ 	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+-			volatile uint32_t *line = EARLY_FB +
++			volatile uint8_t *line = EARLY_FB +
+ 			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
+-			    early_col * EARLY_CELL_W;
++			    0;
+ 			for (unsigned int gx = 0; gx < 8; gx++) {
+ 				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+ 				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					line[gx * EARLY_SCALE + sx] = pixel;
++					early_pixel(line, early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, pixel);
+ 				}
+ 			}
+ 		}
+@@ -99,7 +100,7 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ 	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+ 		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+-			EARLY_FB[y * EARLY_STRIDE + x] = color;
++			early_pixel(EARLY_FB + y * EARLY_STRIDE, x, color);
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -133,7 +134,7 @@ void
+ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+-	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	early_fb = (volatile uint8_t *)(uintptr_t)base;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }

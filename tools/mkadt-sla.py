@@ -60,7 +60,7 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'topaz boot manifest').digest()
 # SLA: the extracted iPhone X ADT lives in the project out/ dir, not in the
 # repo (rule 10: Apple artifacts must never be committed).
 D22AP_ADT = os.environ.get('SLA_D22AP_ADT',
-                           '/media/domy/File/hackios-sla/out/ipsw12/d22ap-12.4.1.adt')
+                           '/home/domy/Projects/hackios-sla/out/ipsw12/d22ap-12.4.1.adt')
 
 
 def d22ap_product(path=D22AP_ADT):

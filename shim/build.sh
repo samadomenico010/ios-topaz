@@ -36,12 +36,12 @@ fi
 # lk2nd refuses `fastboot boot` with "dtb not found" unless the boot image
 # header carries a QCDT (copy_dtb() path). Reuse the QCDT built by our lk2nd
 # build; it contains the SLA control DTB with msm-id 303 / board-id 0x1fb0.
-SLA_QCDT="${SLA_QCDT:-/media/domy/File/hackios-sla/out/sla-qcdt.img}"
+SLA_QCDT="${SLA_QCDT:-/home/domy/Projects/hackios-sla/out/sla-qcdt.img}"
 
 # SLA-L02: legacy boot-image header with the parameters from BoardConfig.mk
 # (base 0x80000000, page 2048, kernel offset 0x8000, ramdisk offset 0x01000000,
 #  tags offset 0x00000100) -- the 2017 aboot rejects v4 images.
-MKBOOTIMG="${MKBOOTIMG:-python3 /media/domy/File/hackios-sla/repos/lk2nd/lk2nd/scripts/mkbootimg}"
+MKBOOTIMG="${MKBOOTIMG:-python3 /home/domy/Projects/hackios-sla/repos/lk2nd/lk2nd/scripts/mkbootimg}"
 $MKBOOTIMG --header_version 0 --base 0x80000000 --pagesize 2048 \
 	--kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
 	--kernel out/Image --ramdisk out/ramdisk.bin --qcdt "$SLA_QCDT" \
