@@ -1,0 +1,65 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index b926886..eec89ae 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1831,7 +1831,7 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+  * above low globals, where the KVA has nothing, so the early console
+  * survives the TTBR0 teardown. Slots in use or no L2 table: no alias.
+  */
+-#define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#define SWEET_EARLY_FB_VA (LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE)
+ static bool sweet_early_fb_mapped;
+ 
+ static void
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index e01c124..1071220 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -634,6 +634,10 @@
+ #if __ARM_ARCH_8_5__
+ #define SCTLR_CSEH_DEFAULT        (0)
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#elif defined(TOPAZ_4K)
++/* SLA A53 is ARMv8.0: EIS/EOS (ARMv8.2) must not be written to SCTLR. */
++#define SCTLR_CSEH_DEFAULT        (0)
++#define SCTLR_DSSBS_DEFAULT       (0)
+ #else
+ #define SCTLR_CSEH_DEFAULT        (SCTLR_EIS | SCTLR_EOS)
+ #define SCTLR_DSSBS_DEFAULT       (0)
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 95228f1..7f2992a 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -600,7 +600,11 @@ Lsweet_mark_pixel:
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+ 	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	#if defined(TOPAZ_4K)
++	lsl		x2, x2, #4		// 4K: 16 bootstrap pages
++#else
++	lsl		x2, x2, #2
++#endif							// Shift by 2 for num entries on 4 pages
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -867,10 +871,16 @@ common_start:
+ 
+ 	cbnz		x21, 1f
+ #endif /* __ARM_KERNEL_PROTECT__ */
++#if defined(TOPAZ_4K)
++	/* Before MMU on, vectors must be PA-based (ios-kugo VINCE fix). */
++	adrp	x0, EXT(LowExceptionVectorBase)@page
++	add	x0, x0, EXT(LowExceptionVectorBase)@pageoff
++#else
+ 	adrp	x0, EXT(ExceptionVectorsBase)@page			// Load exception vectors base address
+-	add		x0, x0, EXT(ExceptionVectorsBase)@pageoff
+-	add		x0, x0, x22									// Convert exception vector address to KVA
+-	sub		x0, x0, x23
++	add	x0, x0, EXT(ExceptionVectorsBase)@pageoff
++	add	x0, x0, x22									// Convert exception vector address to KVA
++	sub	x0, x0, x23
++#endif
+ 1:
+ 	MSR_VBAR_EL1_X0
+ 
