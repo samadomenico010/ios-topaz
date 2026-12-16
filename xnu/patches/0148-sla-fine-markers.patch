@@ -1,0 +1,124 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 95228f1..811e363 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -764,6 +764,29 @@ Lsla_mark1_pixel:
+  *	TPIDRRO_EL0 - CPU number
+  */
+ common_start:
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* SLA fine marker A */
++	MOV64	x16, (0x90000000 + 1024 * 2160 + 64)
++	mov		w17, #-1
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	dsb		sy
++#endif
++
+ 
+ #if HAS_NEX_PG
+ 	mov x19, lr
+@@ -776,6 +799,29 @@ common_start:
+ 	add		x0, x0, EXT(sysreg_restore)@pageoff
+ 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
+ 	MSR_TCR_EL1_X1
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* SLA fine marker B */
++	MOV64	x16, (0x90000000 + 992 * 2160 + 128)
++	mov		w17, #-1
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	dsb		sy
++#endif
++
+ 
+ 	/* Set up translation table base registers.
+ 	 *	TTBR0 - V=P table @ top of kernel
+@@ -790,6 +836,29 @@ common_start:
+ 	mov		x19, lr
+ 	bl		EXT(set_mmu_ttb)
+ 	mov		lr, x19
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* SLA fine marker C */
++	MOV64	x16, (0x90000000 + 960 * 2160 + 192)
++	mov		w17, #-1
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	dsb		sy
++#endif
++
+ 	add		x0, x25, PGBYTES
+ 	and		x0, x0, #(TTBR_BADDR_MASK)
+ 	MSR_TTBR1_EL1_X0
+@@ -881,6 +950,29 @@ common_start:
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* SLA fine marker D */
++	MOV64	x16, (0x90000000 + 928 * 2160 + 256)
++	mov		w17, #-1
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	str		w17, [x16], #4
++	dsb		sy
++#endif
++
+ 	isb		sy
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
