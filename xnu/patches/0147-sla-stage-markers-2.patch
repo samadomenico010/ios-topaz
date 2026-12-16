@@ -1,0 +1,56 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 79f19c2..95228f1 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -883,6 +883,25 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* Stage 2 marker (SLA 720x1280x3). */
++	MOV64	x0, (0x90000000 + 1152 * 2160 + 256)
++	mov		w1, #0x000000ff
++	mov		x2, #32
++	mov		x4, #2160
++Lslastage2_row:
++	mov		x3, #64
++	mov		x5, x0
++Lslastage2_pixel:
++	str		w1, [x5], #4
++	subs	x3, x3, #1
++	b.ne	Lslastage2_pixel
++	add		x0, x0, x4
++	subs	x2, x2, #1
++	b.ne	Lslastage2_row
++	dsb		sy
++#endif
++
+ #if !VMAPPLE && !defined(SWEET)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+@@ -1002,6 +1021,25 @@ arm_init_tramp:
+ 
+ 	mov		lr, x19
+ 
++
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* Stage 3 marker (SLA 720x1280x3). */
++	MOV64	x0, (0x90000000 + 1088 * 2160 + 320)
++	mov		w1, #0x00ff00ff
++	mov		x2, #32
++	mov		x4, #2160
++Lslastage3_row:
++	mov		x3, #64
++	mov		x5, x0
++Lslastage3_pixel:
++	str		w1, [x5], #4
++	subs	x3, x3, #1
++	b.ne	Lslastage3_pixel
++	add		x0, x0, x4
++	subs	x2, x2, #1
++	b.ne	Lslastage3_row
++	dsb		sy
++#endif
+ 	/* Return to arm_init() */
+ 	ret
+ 
