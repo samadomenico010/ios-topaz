@@ -1,0 +1,100 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 42362c5..ecdcb16 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -542,6 +542,12 @@ arm_init(
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
+ 	sweet_early_mark(20, "kprintf startup complete");
++	{
++		uint32_t slafault = 0;
++		if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault) {
++			sla_fault_arm();
++		}
++	}
+ 	if (serial_exists) {
+ 		sweet_early_disable();
+ 	}
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 3889ccd..d908323 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -37,6 +37,7 @@
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/monotonic.h>
++#include <arm64/sweet_early.h>
+ #include <arm64/instructions.h>
+ 
+ #include <kern/debug.h>
+@@ -601,6 +602,11 @@ is_platform_error(uint32_t esr)
+ void
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
++#if defined(SWEET)
++	if (sla_fault_is_armed() && !PSR64_IS_USER(get_saved_state_cpsr(&context->ss))) {
++		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++	}
++#endif
+ 	esr_exception_class_t  class   = ESR_EC(esr);
+ 	arm_saved_state_t    * state   = &context->ss;
+ 	thread_t               thread  = current_thread();
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 49f6ca2..99d8310 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -32,6 +32,13 @@ extern unsigned char iso_font[256 * 16];
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
++static unsigned int sla_fault_armed;
++
++void
++sla_fault_arm(void) { sla_fault_armed = 1; }
++
++unsigned int
++sla_fault_is_armed(void) { return sla_fault_armed; }
+ 
+ static void
+ sweet_early_clear_row(void)
+@@ -130,6 +137,26 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* Kernel-fault screen: draws ESR/ELR/FAR to the framebuffer and spins, before TZ can reset. */
++void
++sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr)
++{
++	static const char hexd[] = "0123456789abcdef";
++	early_disabled = 0;
++	early_started = 0;
++	early_row = 0;
++	early_col = 0;
++	sweet_early_string("\nSLA FAULT ESR=");
++	for (int i = 28; i >= 0; i -= 4) { sweet_early_putc(hexd[(esr >> i) & 0xf]); }
++	sweet_early_string(" FAR=");
++	for (int i = 60; i >= 0; i -= 4) { sweet_early_putc(hexd[(far >> i) & 0xf]); }
++	sweet_early_string(" ELR=");
++	for (int i = 60; i >= 0; i -= 4) { sweet_early_putc(hexd[(elr >> i) & 0xf]); }
++	sweet_early_putc('\n');
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (;;) { __asm__ volatile("wfe"); }
++}
++
+ void
+ sweet_early_relocate(uint64_t base)
+ {
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index d7a25f2..0e074ce 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -10,6 +10,9 @@
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
++void sla_fault_arm(void);
++unsigned int sla_fault_is_armed(void);
++void sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ #else
