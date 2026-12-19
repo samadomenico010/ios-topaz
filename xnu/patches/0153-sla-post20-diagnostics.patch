@@ -1,0 +1,448 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -101,19 +101,22 @@
+ void
+ sweet_early_mark(unsigned int stage, const char *label)
+ {
+-	if (early_disabled || stage > 20) {
++	if (early_disabled) {
+ 		return;
+ 	}
+-	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+-	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+-		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+-			early_pixel(EARLY_FB + y * EARLY_STRIDE, x, color);
++	/* Only the first 15 bars fit across the 720-pixel SLA panel. */
++	if (stage <= 14) {
++		uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
++		for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
++			for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
++				early_pixel(EARLY_FB + y * EARLY_STRIDE, x, color);
++			}
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_string("SWEET EARLY ");
+ 	if (stage >= 10) {
+-		sweet_early_putc((char)('0' + stage / 10));
++		sweet_early_putc((char)('0' + (stage / 10) % 10));
+ 	}
+ 	sweet_early_putc((char)('0' + stage % 10));
+ 	sweet_early_string(": ");
+@@ -137,27 +140,92 @@
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+-/* Kernel-fault screen: draws ESR/ELR/FAR to the framebuffer and spins, before TZ can reset. */
+-void
+-sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr)
++static void
++sla_hex32(uint32_t v)
++{
++	static const char hexd[] = "0123456789abcdef";
++	for (int i = 28; i >= 0; i -= 4) {
++		sweet_early_putc(hexd[(v >> i) & 0xf]);
++	}
++}
++
++static void
++sla_hex64(uint64_t v)
+ {
+ 	static const char hexd[] = "0123456789abcdef";
++	for (int i = 60; i >= 0; i -= 4) {
++		sweet_early_putc(hexd[(v >> i) & 0xf]);
++	}
++}
++
++static void
++sla_fault_print(const char *kind, uint32_t esr, uint64_t far, uint64_t elr)
++{
+ 	early_disabled = 0;
+ 	early_started = 0;
+ 	early_row = 0;
+ 	early_col = 0;
+-	sweet_early_string("\nSLA FAULT ESR=");
+-	for (int i = 28; i >= 0; i -= 4) { sweet_early_putc(hexd[(esr >> i) & 0xf]); }
++	sweet_early_string("\nSLA ");
++	sweet_early_string(kind);
++	sweet_early_string(" ESR=");
++	sla_hex32(esr);
+ 	sweet_early_string(" FAR=");
+-	for (int i = 60; i >= 0; i -= 4) { sweet_early_putc(hexd[(far >> i) & 0xf]); }
++	sla_hex64(far);
+ 	sweet_early_string(" ELR=");
+-	for (int i = 60; i >= 0; i -= 4) { sweet_early_putc(hexd[(elr >> i) & 0xf]); }
++	sla_hex64(elr);
+ 	sweet_early_putc('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Kernel-fault screen: draws ESR/ELR/FAR to the framebuffer and spins, before TZ can reset. */
++void
++sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr)
++{
++	sla_fault_print("FAULT", esr, far, elr);
+ 	for (;;) { __asm__ volatile("wfe"); }
+ }
+ 
+ void
++sla_serror_report(uint32_t esr, uint64_t far, uint64_t elr)
++{
++	sla_fault_print("SERROR", esr, far, elr);
++	for (;;) { __asm__ volatile("wfe"); }
++}
++
++/* Log the first few asynchronous exceptions without stopping the boot. */
++void
++sla_irq_report(uint32_t intid, uint32_t cpsr, uint64_t elr)
++{
++	static unsigned int reports;
++	if (early_disabled || reports >= 12) {
++		return;
++	}
++	reports++;
++	sweet_early_string("\nSLA IRQ id=");
++	sla_hex32(intid);
++	sweet_early_string(" PSR=");
++	sla_hex32(cpsr);
++	sweet_early_string(" ELR=");
++	sla_hex64(elr);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++sla_fiq_report(uint32_t cpsr, uint64_t elr)
++{
++	static unsigned int reports;
++	if (early_disabled || reports >= 12) {
++		return;
++	}
++	reports++;
++	sweet_early_string("\nSLA FIQ PSR=");
++	sla_hex32(cpsr);
++	sweet_early_string(" ELR=");
++	sla_hex64(elr);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
+ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -13,6 +13,9 @@
+ void sla_fault_arm(void);
+ unsigned int sla_fault_is_armed(void);
+ void sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr);
++void sla_serror_report(uint32_t esr, uint64_t far, uint64_t elr);
++void sla_irq_report(uint32_t intid, uint32_t cpsr, uint64_t elr);
++void sla_fiq_report(uint32_t cpsr, uint64_t elr);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ #else
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -506,10 +506,15 @@
+ }
+ 
+ void
+-sleh_synchronous_sp1(arm_context_t *context, uint32_t esr, vm_offset_t far __unused)
++sleh_synchronous_sp1(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
+ 	esr_exception_class_t  class = ESR_EC(esr);
+ 	arm_saved_state_t    * state = &context->ss;
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(state));
++	}
++#endif
+ 
+ 	switch (class) {
+ 	case ESR_EC_UNCATEGORIZED:
+@@ -603,8 +608,11 @@
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
+ #if defined(SWEET)
+-	if (sla_fault_is_armed() && !PSR64_IS_USER(get_saved_state_cpsr(&context->ss))) {
+-		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++	if (sla_fault_is_armed()) {
++		uint32_t cpsr = get_saved_state_cpsr(&context->ss);
++		if (!PSR64_IS_USER(cpsr)) {
++			sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++		}
+ 	}
+ #endif
+ 	esr_exception_class_t  class   = ESR_EC(esr);
+@@ -1946,6 +1954,11 @@
+ 	extern uint32_t sla_vtimer_intid;
+ 	uint32_t iar = *(volatile uint32_t *)(sla_gicc_base + 0x0c);
+ 	uint32_t intid = iar & 0x3ff;
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		sla_irq_report(intid, get_saved_state_cpsr(state), get_saved_state_pc(state));
++	}
++#endif
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return;
+@@ -2037,6 +2050,11 @@
+ #if MACH_ASSERT
+ 	int preemption_level = sleh_get_preemption_level();
+ #endif
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		sla_fiq_report(get_saved_state_cpsr(state), get_saved_state_pc(state));
++	}
++#endif
+ 
+ #if MONOTONIC_FIQ
+ 	uint64_t pmcr0 = 0, upmsr = 0;
+@@ -2136,6 +2154,11 @@
+ void
+ sleh_serror(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		sla_serror_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++	}
++#endif
+ 	task_vtimer_check(current_thread());
+ 
+ 	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_EXCP_SERR_ARM, 0) | DBG_FUNC_START,
+@@ -2230,10 +2253,15 @@
+ }
+ 
+ void
+-sleh_invalid_stack(arm_context_t *context, uint32_t esr __unused, vm_offset_t far __unused)
++sleh_invalid_stack(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
+ 	thread_t thread = current_thread();
+ 	vm_offset_t kernel_stack_bottom, sp;
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++	}
++#endif
+ 
+ 	sp = get_saved_state_sp(&context->ss);
+ 	kernel_stack_bottom = round_page(thread->machine.kstackptr) - KERNEL_STACK_SIZE;
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -590,28 +590,37 @@
+ 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
++	sweet_early_mark(21, "before PE_create_console");
+ 	PE_create_console();
++	sweet_early_mark(27, "PE_create_console done");
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++	sweet_early_mark(28, "PE_init_printf done");
+ 
+ #if __arm64__
+ #if DEBUG
+ 	dump_kva_space();
+ #endif
+ #endif
++	sweet_early_mark(29, "dump_kva_space done");
+ 
+ 	cpu_machine_idle_init(TRUE);
++	sweet_early_mark(30, "cpu_machine_idle_init done");
+ 
++	sweet_early_mark(31, "calling PE_init_platform");
+ 	PE_init_platform(TRUE, &BootCpuData);
++	sweet_early_mark(36, "PE_init_platform(TRUE) done");
+ 
+ #if __arm64__
+ 	extern bool cpu_config_correct;
+ 	if (!cpu_config_correct) {
+ 		panic("The cpumask=N boot arg cannot be used together with cpus=N, and the boot CPU must be enabled");
+ 	}
++	sweet_early_mark(37, "cpu_config_correct done");
+ 
+ 	ml_map_cpu_pio();
++	sweet_early_mark(38, "ml_map_cpu_pio done");
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs();
+@@ -620,6 +629,7 @@
+ #endif
+ 
+ 	cpu_timebase_init(TRUE);
++	sweet_early_mark(39, "cpu_timebase_init done");
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
+@@ -627,7 +637,9 @@
+ #endif /* KPERF */
+ 
+ 	PE_init_cpu();
++	sweet_early_mark(40, "PE_init_cpu done");
+ 	fiq_context_init(TRUE);
++	sweet_early_mark(41, "fiq_context_init done");
+ 
+ 
+ #if HIBERNATION
+@@ -656,6 +668,7 @@
+ 
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
++	sweet_early_mark(42, "dram lookup done");
+ 
+ 	/*
+ 	 * Initialize the stack protector for all future calls
+@@ -669,6 +682,7 @@
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	sweet_early_mark(43, "calling machine_startup");
+ 	machine_startup(args);
+ }
+ 
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -21,6 +21,7 @@
+ #include <os/overflow.h>
+ 
+ #include <pexpert/arm64/board_config.h>
++#include <arm64/sweet_early.h>
+ 
+ 
+ /* extern references */
+@@ -225,7 +226,9 @@
+ 		break;
+ 
+ 	default:
++		sweet_early_mark(24, "initialize_screen call");
+ 		initialize_screen(info, op);
++		sweet_early_mark(25, "initialize_screen done");
+ 		break;
+ 	}
+ 
+@@ -425,8 +428,12 @@
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ 		pe_identify_machine(boot_args_ptr);
+ 	} else {
++		sweet_early_mark(32, "pe_arm_init_interrupts call");
+ 		pe_arm_init_interrupts(args);
++		sweet_early_mark(33, "pe_arm_init_interrupts done");
++		sweet_early_mark(34, "pe_arm_init_debug call");
+ 		pe_arm_init_debug(args);
++		sweet_early_mark(35, "pe_arm_init_debug done");
+ 	}
+ 
+ 	if (!vm_initialized) {
+@@ -511,12 +518,15 @@
+ 	 * Do this before the VRAM is trashed.
+ 	 */
+ 	check_for_panic_log();
++	sweet_early_mark(22, "check_for_panic_log done");
+ 
++	sweet_early_mark(23, "PE_initialize_console enter");
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++	sweet_early_mark(26, "PE_initialize_console returned");
+ }
+ 
+ int
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -37,6 +37,7 @@
+ #include <arm/misc_protos.h>
+ #include <arm/machdep_call.h>
+ #include <arm/machine_routines.h>
++#include <arm64/sweet_early.h>
+ #include <arm/rtclock.h>
+ #include <arm/cpuid_internal.h>
+ #include <arm/cpu_capabilities.h>
+@@ -476,6 +477,7 @@
+ void
+ machine_startup(__unused boot_args * args)
+ {
++	sweet_early_mark(44, "machine_startup entered");
+ #if defined(HAS_IPI) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_parse_boot_argn("fastipi", &gFastIPI, sizeof(gFastIPI))) {
+ 		gFastIPI = 1;
+@@ -484,11 +486,13 @@
+ 
+ 
+ 	machine_conf();
++	sweet_early_mark(45, "machine_conf done");
+ 
+ 
+ 	/*
+ 	 * Kick off the kernel bootstrap.
+ 	 */
++	sweet_early_mark(46, "calling kernel_bootstrap");
+ 	kernel_bootstrap();
+ 	/* NOTREACHED */
+ }
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -124,6 +124,9 @@
+ #include <sys/ktrace.h>
+ #include <sys/trust_caches.h>
+ #include <sys/code_signing.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <arm64/sweet_early.h>
++#endif
+ #include <libkern/section_keywords.h>
+ 
+ #include <kern/waitq.h>
+@@ -226,6 +229,9 @@
+ 		kprintf("kernel_bootstrap: %s\n", message);
+ 	}
+ 	kernel_debug_string_early(message);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(49, message);
++#endif
+ }
+ 
+ static inline void
+@@ -426,9 +432,15 @@
+ 	thread_t        thread;
+ 	char            namep[16];
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(47, "kernel_bootstrap entered");
++#endif
+ 	printf("%s\n", version); /* log kernel version */
+ 
+ 	scale_setup();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(48, "scale_setup done");
++#endif
+ 
+ 	kernel_bootstrap_log("vm_mem_bootstrap");
+ 	vm_mem_bootstrap();
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -44,6 +44,9 @@
+ #include <kern/startup.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <arm64/sweet_early.h>
++#endif
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
+@@ -671,6 +674,13 @@
+ void
+ console_write_char(char c)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* Keep the SLA bootstrap log on the 24bpp early console while diagnosing. */
++	if (sla_fault_is_armed()) {
++		sweet_early_putc(c);
++		return;
++	}
++#endif
+ 	console_write(&c, 1);
+ }
+ 
