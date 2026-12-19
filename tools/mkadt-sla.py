@@ -60,7 +60,7 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'topaz boot manifest').digest()
 # SLA: the extracted iPhone X ADT lives in the project out/ dir, not in the
 # repo (rule 10: Apple artifacts must never be committed).
 D22AP_ADT = os.environ.get('SLA_D22AP_ADT',
-                           '/home/domy/Projects/hackios-sla/out/ipsw12/d22ap-12.4.1.adt')
+                           '/mnt/files/Projects/SLA-L02/hackios-sla/out/ipsw12/d22ap-12.4.1.adt')
 
 
 def d22ap_product(path=D22AP_ADT):
@@ -146,16 +146,17 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     # QEMU retains its original single-CPU tree: its MPIDRs differ from sweet.
     cpu_nodes = []
     for core in range(1 if qemu else 4):
+        mpidr = 0x100 + core   # phone MPIDR = 0x80000100 (Aff1=1, Aff0=core)
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
             ('compatible', cstr('qcom,msm8917') + cstr('ARM,v8')),
-            ('reg', u32(core)),  # SLA: single A53 cluster, MPIDR Aff0 = 0..3
+            ('reg', u32(mpidr)),  # must match MPIDR & AFF1|AFF0 in ml_get_cpu_number()
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
-            ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
+            ('cluster-id', u32(1)),  # AFF1=1; ML keyed by reg, this is descriptive
             ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
-            ('die-cluster-id', u32(0)),
-            ('cluster-core-id', u32(core)),
+            ('die-cluster-id', u32(1)),
+            ('cluster-core-id', u32(core)),  # AFF0 = core
             ('l2-cache-id', u32(0)),  # gold L2
             ('l3-cache-id', u32(0)),
             ('state', cstr('running' if core == 0 else 'stopped')),
