@@ -1,0 +1,735 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -115,6 +115,9 @@
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_string("SWEET EARLY ");
++	if (stage >= 100) {
++		sweet_early_putc((char)('0' + (stage / 100) % 10));
++	}
+ 	if (stage >= 10) {
+ 		sweet_early_putc((char)('0' + (stage / 10) % 10));
+ 	}
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -67,6 +67,10 @@
+ 
+ #include <machine/pal_routines.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++#endif
++
+ #define LOG kprintf
+ //#define LOG IOLog
+ #define MATCH_DEBUG     0
+@@ -1013,6 +1017,9 @@
+ void
+ IOService::registerService( IOOptionBits options )
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(220, "registerService enter");
++#endif
+ 	OSDataAllocation<char> pathBuf;
+ 	const char *        path;
+ 	char *              skip;
+@@ -1027,12 +1034,18 @@
+ 	}
+ 
+ 	if (parent != root) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(221, "registerService not member");
++#endif
+ 		IOLog("%s: not registry member at registerService()\n", getName());
+ 		return;
+ 	}
+ 
+ 	// Allow the Platform Expert to adjust this node.
+ 	if (gIOPlatform && (!gIOPlatform->platformAdjustService(this))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(222, "registerService adjust fail");
++#endif
+ 		return;
+ 	}
+ 
+@@ -1063,7 +1076,13 @@
+ 		IOLog( "%s\n", path );
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(223, "registerService before startMatching");
++#endif
+ 	startMatching( options );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(224, "registerService after startMatching");
++#endif
+ }
+ 
+ void
+@@ -1129,7 +1148,13 @@
+ 		} else if (!sync || (kIOServiceAsynchronous & options)) {
+ 			// assertion will be released when matching job is complete
+ 			releaseAssertion = false;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(106, "startMatching before startJob");
++#endif
+ 			_IOServiceJob::startJob( this, kMatchNubJob, options );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(107, "startMatching after startJob");
++#endif
+ 		} else {
+ 			do {
+ 				if ((__state[1] & kIOServiceNeedConfigState)) {
+@@ -3828,6 +3853,9 @@
+ 	bool                        isDext;
+ 	bool                        categoryConsumed;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(140, "probeCandidates enter");
++#endif
+ 	rematchCountProp = NULL;
+ 	count = 0;
+ 	prop1 = copyProperty(gIORematchPersonalityKey);
+@@ -3984,6 +4012,11 @@
+ 	OSSafeReleaseNULL(matches);
+ 	OSSafeReleaseNULL(rematchCountProp);
+ 
++	if (familyMatches == NULL) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(141, "probeCandidates no familyMatches");
++#endif
++	}
+ 	if (familyMatches) {
+ 		while (!needReloc
+ 		    && (props = (OSDictionary *) familyMatches->getFirstObject())) {
+@@ -4098,6 +4131,11 @@
+ 
+ 	// start the best (until success) of each category
+ 
++	if (startDict == NULL) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(142, "probeCandidates no startDict");
++#endif
++	}
+ 	iter = OSCollectionIterator::withCollection( startDict );
+ 	assert(startDict || !iter);
+ 	if (iter) {
+@@ -4147,7 +4185,17 @@
+ 						 * If a dext fails to start because an upgrade happened
+ 						 * concurrently, then the matching process has to restart
+ 						 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++						sweet_early_mark(143, "probeCandidates before startCandidate");
++#endif
+ 						started = startCandidate( inst );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++						if (started) {
++							sweet_early_mark(144, "probeCandidates startCandidate ok");
++						} else {
++							sweet_early_mark(145, "probeCandidates startCandidate fail");
++						}
++#endif
+ #if IOMATCHDEBUG
+ 						if ((debugFlags & kIOLogStart) && (false == started)) {
+ 							LOG( "%s::start(%s) <%d> failed\n", inst->getName(), getName(),
+@@ -4218,6 +4266,9 @@
+ 	if (startDict) {
+ 		startDict->release();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(146, "probeCandidates exit");
++#endif
+ }
+ 
+ /*
+@@ -4697,6 +4748,9 @@
+ 		ok = service->attach( this );
+ 	}
+ 	if (!ok) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(153, "startCandidate attach fail");
++#endif
+ 		OSSafeReleaseNULL(obj);
+ 		return false;
+ 	}
+@@ -4850,7 +4904,17 @@
+ 		clock_get_uptime(&startTime);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(150, "startCandidate before start");
++#endif
+ 	ok = service->start(this);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (ok) {
++		sweet_early_mark(151, "startCandidate start ok");
++	} else {
++		sweet_early_mark(152, "startCandidate start fail");
++	}
++#endif
+ 
+ 	if (recordTime) {
+ 		clock_get_uptime(&endTime);
+@@ -5043,17 +5107,35 @@
+ {
+ 	_IOConfigThread *   inst;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(110, "configThread enter");
++#endif
+ 	do {
+ 		if (!(inst = new _IOConfigThread)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(111, "configThread new fail");
++#endif
+ 			continue;
+ 		}
+ 		if (!inst->init()) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(112, "configThread init fail");
++#endif
+ 			continue;
+ 		}
+ 		thread_t thread;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(113, "configThread before kthread");
++#endif
+ 		if (KERN_SUCCESS != kernel_thread_start(&_IOConfigThread::main, inst, &thread)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(115, "configThread kthread fail");
++#endif
+ 			continue;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(114, "configThread after kthread");
++#endif
+ 
+ 		char threadName[MAXTHREADNAMESIZE];
+ 		snprintf(threadName, sizeof(threadName), "IOConfigThread_'%s'", name);
+@@ -5261,6 +5343,9 @@
+ 	bool                didRegister;
+ 	OSArray *           notifiers[2] = {NULL};
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(130, "doServiceMatch enter");
++#endif
+ //    job->nub->deliverNotification( gIOPublishNotification,
+ //                              kIOServiceRegisteredState, 0xffffffff );
+ 
+@@ -5268,6 +5353,9 @@
+ 		matches = gIOCatalogue->findDrivers( this, &catalogGeneration );
+ 		// the matches list should always be created by findDrivers()
+ 		if (matches) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(132, "doServiceMatch matches");
++#endif
+ 			lockForArbitration();
+ 			if (0 == (__state[0] & kIOServiceFirstPublishState)) {
+ 				getMetaClass()->addInstance(this);
+@@ -5315,10 +5403,23 @@
+ 					}
+ 					resourceKeys = copyPropertyKeys();
+ 				}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(133, "doServiceMatch before probeCandidates");
++#endif
+ 				probeCandidates( matches );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(134, "doServiceMatch after probeCandidates");
++#endif
+ 			} else {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(136, "doServiceMatch skip probe");
++#endif
+ 				matches->release();
+ 			}
++		} else {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(131, "doServiceMatch no matches");
++#endif
+ 		}
+ 
+ 		lockForArbitration();
+@@ -5363,6 +5464,9 @@
+ 
+ 	_adjustBusy( -1 );
+ 	unlockForArbitration();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(135, "doServiceMatch exit");
++#endif
+ }
+ 
+ UInt32
+@@ -5763,6 +5867,9 @@
+ 	kern_return_t   kr;
+ 	thread_precedence_policy_data_t precedence = { -1 };
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(116, "config main enter");
++#endif
+ 	kr = thread_policy_set(current_thread(),
+ 	    THREAD_PRECEDENCE_POLICY,
+ 	    (thread_policy_t) &precedence,
+@@ -5770,11 +5877,20 @@
+ 	if (KERN_SUCCESS != kr) {
+ 		IOLog("thread_policy_set(%d)\n", kr);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(117, "config main policy done");
++#endif
+ 
+ 	do {
+ //	randomDelay();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(118, "config main before sem wait");
++#endif
+ 		semaphore_wait( gJobsSemaphore );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(119, "config main after sem wait");
++#endif
+ 
+ 		IOTakeLock( gJobsLock );
+ 		job = (_IOServiceJob *) gJobs->getFirstObject();
+@@ -5788,6 +5904,9 @@
+ 		IOUnlock( gJobsLock );
+ 
+ 		if (job) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(120, "config main job");
++#endif
+ 			nub = job->nub;
+ 
+ 			if (gIOKitDebug & kIOLogConfig) {
+@@ -5797,7 +5916,13 @@
+ 
+ 			switch (job->type) {
+ 			case kMatchNubJob:
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(121, "config main before doServiceMatch");
++#endif
+ 				nub->doServiceMatch( job->options );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(122, "config main after doServiceMatch");
++#endif
+ 				break;
+ 
+ 			default:
+@@ -5833,6 +5958,9 @@
+ 		LOG("config(%p): terminating\n", IOSERVICE_OBFUSCATE(IOThreadSelf()));
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(123, "config main exit");
++#endif
+ 	self->release();
+ }
+ 
+@@ -5886,6 +6014,9 @@
+ 
+ 	assert( job );
+ 	nub = job->nub;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(100, "pingConfig enter");
++#endif
+ 
+ 	IOTakeLock( gJobsLock );
+ 
+@@ -5904,6 +6035,9 @@
+ 	    || (nub == gIOResources)
+ 	    || !gCPUsRunning));
+ 	if (create) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(101, "pingConfig create");
++#endif
+ 		gNumConfigThreads++;
+ 		gNumWaitingThreads++;
+ 		if (gNumConfigThreads > gHighNumConfigThreads) {
+@@ -5919,10 +6053,22 @@
+ 		if (gIOKitDebug & kIOLogConfig) {
+ 			LOG("config(%d): creating\n", gNumConfigThreads - 1);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(102, "pingConfig before configThread");
++#endif
+ 		_IOConfigThread::configThread(nub->getName());
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(103, "pingConfig after configThread");
++#endif
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(104, "pingConfig before signal");
++#endif
+ 	semaphore_signal( gJobsSemaphore );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(105, "pingConfig after signal");
++#endif
+ }
+ 
+ struct IOServiceMatchContext {
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -64,6 +64,10 @@
+ #include <sys/sysctl.h>
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++#endif
++
+ #define kShutdownTimeout    30 //in secs
+ 
+ #if defined(XNU_TARGET_OS_OSX)
+@@ -132,10 +136,18 @@
+ 	OSData *            busFrequency;
+ 	uint32_t            debugFlags;
+ 
+-
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(160, "PE start enter");
++#endif
+ 	if (!super::start(provider)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(167, "PE start super fail");
++#endif
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(161, "PE start after super");
++#endif
+ 
+ 	// Override the mapper present flag is requested by boot arguments, if SIP disabled.
+ #if CONFIG_CSR
+@@ -175,11 +187,20 @@
+ 	setPlatform( this );
+ 	gIOPlatform = this;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(162, "PE start before PMInstantiate");
++#endif
+ 	PMInstantiatePowerDomains();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(163, "PE start after PMInstantiate");
++#endif
+ 
+ #if !defined(__x86_64__)
+ 	publishPlatformUUIDAndSerial();
+ #endif /* !defined(__x86_64__) */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(164, "PE start after publishUUID");
++#endif
+ 
+ #if defined (__x86_64__)
+ 	if (PEGetCoprocessorVersion() >= kCoprocessorVersion2) {
+@@ -191,7 +212,18 @@
+ 	PE_parse_boot_argn("enforce_platform_action_safety", &gEnforcePlatformActionSafety,
+ 	    sizeof(gEnforcePlatformActionSafety));
+ 
+-	return configure(provider);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(165, "PE start before configure");
++#endif
++	bool configure_ok = configure(provider);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (configure_ok) {
++		sweet_early_mark(166, "PE start configure ok");
++	} else {
++		sweet_early_mark(168, "PE start configure fail");
++	}
++#endif
++	return configure_ok;
+ }
+ 
+ bool
+@@ -537,10 +569,25 @@
+ void
+ IOPlatformExpert::PMInstantiatePowerDomains( void )
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(170, "PMInstantiate enter");
++#endif
+ 	root = new IOPMrootDomain;
+ 	root->init();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(171, "PMInstantiate after init");
++#endif
+ 	root->attach(this);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(172, "PMInstantiate after attach");
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(173, "PMInstantiate before root start");
++#endif
+ 	root->start(this);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(174, "PMInstantiate after root start");
++#endif
+ }
+ 
+ 
+@@ -1569,14 +1616,26 @@
+ IODTPlatformExpert::probe( IOService * provider,
+     SInt32 * score )
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(180, "IODT probe enter");
++#endif
+ 	if (!super::probe( provider, score)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(181, "IODT probe super fail");
++#endif
+ 		return NULL;
+ 	}
+ 
+ 	// check machine types
+ 	if (!provider->compareNames( getProperty( gIONameMatchKey ))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(182, "IODT probe name fail");
++#endif
+ 		return NULL;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(183, "IODT probe ok");
++#endif
+ 
+ 	return this;
+ }
+@@ -1584,11 +1643,23 @@
+ bool
+ IODTPlatformExpert::configure( IOService * provider )
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(190, "IODT configure enter");
++#endif
+ 	if (!super::configure( provider)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(191, "IODT configure super fail");
++#endif
+ 		return false;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(192, "IODT configure before processTopLevel");
++#endif
+ 	processTopLevel( provider );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(193, "IODT configure after processTopLevel");
++#endif
+ 
+ 	return true;
+ }
+@@ -1615,6 +1686,12 @@
+ 	IOService *         nub = NULL;
+ 	bool                ok = true;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(194, "createNubs enter");
++	if (iter == NULL) {
++		sweet_early_mark(195, "createNubs iter null");
++	}
++#endif
+ 	if (iter) {
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+@@ -1636,6 +1713,9 @@
+ 				nub->registerService();
+ 				continue;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(196, "createNubs cpu branch");
++#endif
+ 
+ 			tmpData = (OSData *)next->getProperty("reg");
+ 			assert(tmpData != NULL);
+@@ -1654,6 +1734,9 @@
+ 			 * in the DT/IORegistry in the first place.
+ 			 */
+ 			if (logical_cpu_id < 0) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				sweet_early_mark(197, "createNubs logical<0");
++#endif
+ 				nub->registerService();
+ 				continue;
+ 			}
+@@ -1663,11 +1746,17 @@
+ 			logical_id_added_to_ioreg = nub->setProperty("logical-cluster-id", logical_cluster_id, 32U);
+ 			assert(logical_id_added_to_ioreg == true);
+ #endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_early_mark(198, "createNubs cpu register");
++#endif
+ 			nub->registerService();
+ 		}
+ 		OSSafeReleaseNULL(nub);
+ 		iter->release();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(199, "createNubs exit");
++#endif
+ 
+ 	return ok;
+ }
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -10,6 +10,10 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++#endif
++
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+@@ -25,11 +29,23 @@
+ bool
+ SweetPlatformExpert::start(IOService *provider)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(200, "SweetPE start enter");
++#endif
+ 	IOLog("SWEET: starting device-tree platform expert\n");
+ 	if (!IODTPlatformExpert::start(provider)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(202, "SweetPE IODT start fail");
++#endif
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(201, "SweetPE after IODT start");
++#endif
+ 	registerService();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(203, "SweetPE after registerService");
++#endif
+ 	IOLog("SWEET: platform expert registered\n");
+ 	return true;
+ }
+@@ -54,12 +70,28 @@
+ 	 * SWEET has no NVRAM controller; publish real CPU/device nodes without
+ 	 * inventing one. createNubs adds the topology's logical CPU/cluster IDs.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(204, "SweetPE processTopLevel enter");
++#endif
+ 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
+ 	if (cpus != NULL) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(205, "SweetPE cpus found");
++#endif
+ 		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(207, "SweetPE after cpus nubs");
++#endif
+ 		cpus->release();
++	} else {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(206, "SweetPE cpus missing");
++#endif
+ 	}
+ 	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(208, "SweetPE after top-level nubs");
++#endif
+ 
+ 	/*
+ 	 * No AppleARMIO driver publishes the /arm-io children: do it here so
+@@ -70,6 +102,9 @@
+ 	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
+ 	if (armio != NULL) {
+ 		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_early_mark(209, "SweetPE after armio nubs");
++#endif
+ 		armio->release();
+ 	}
+ }
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -91,6 +91,10 @@
+ __END_DECLS
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++#endif
++
+ #define kIOPMrootDomainClass    "IOPMrootDomain"
+ #define LOG_PREFIX              "PMRD: "
+ 
+@@ -1521,7 +1525,13 @@
+ 	OSSharedPtr<OSIterator>      psIterator;
+ 	OSSharedPtr<OSDictionary>    tmpDict;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(210, "PMRD start enter");
++#endif
+ 	super::start(nub);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(211, "PMRD start after super");
++#endif
+ 
+ 	gRootDomain = this;
+ 	gIOPMSettingAutoWakeCalendarKey = OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey);
+@@ -1724,8 +1734,14 @@
+ 	preventIdleSleepList = OSSet::withCapacity(8);
+ 	preventSystemSleepList = OSSet::withCapacity(2);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(212, "PMRD start before PMinit");
++#endif
+ 	PMinit(); // creates gIOPMWorkLoop
+ 	gIOPMWorkLoop = getIOPMWorkloop();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(213, "PMRD start after PMinit");
++#endif
+ 
+ 	// Create IOPMPowerStateQueue used to queue external power
+ 	// events, and to handle those events on the PM work loop.
+@@ -1750,12 +1766,24 @@
+ 	gPatriarch->attach(this);
+ 	gPatriarch->start(this);
+ 	gPatriarch->addPowerChild(this);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(214, "PMRD start after patriarch");
++#endif
+ 
+ 	registerPowerDriver(this, ourPowerStates, NUM_POWER_STATES);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(215, "PMRD start after registerPowerDriver");
++#endif
+ 	changePowerStateWithTagToPriv(ON_STATE, kCPSReasonInit);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(216, "PMRD start after changePowerState");
++#endif
+ 
+ 	// install power change handler
+ 	gSysPowerDownNotifier = registerPrioritySleepWakeInterest( &sysPowerDownHandler, this, NULL);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(217, "PMRD start after sleepwake notifier");
++#endif
+ 
+ #if DISPLAY_WRANGLER_PRESENT
+ 	wranglerIdleSettings = OSDictionary::withCapacity(1);
+@@ -1789,6 +1817,9 @@
+ 	OSSharedPtr<OSDictionary> matching;
+ 	matching = serviceMatching("IOPMPowerSource");
+ 	psIterator = getMatchingServices(matching.get());
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(218, "PMRD start after getMatchingServices");
++#endif
+ 
+ 	if (psIterator && psIterator->getNextObject()) {
+ 		// There's at least one battery on the system, so we publish
+@@ -1807,6 +1838,9 @@
+ #endif
+ 
+ 	registerService();                  // let clients find us
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_early_mark(219, "PMRD start done");
++#endif
+ 
+ 	return true;
+ }
