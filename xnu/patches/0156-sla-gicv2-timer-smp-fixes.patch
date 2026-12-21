@@ -1,0 +1,732 @@
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -11,6 +11,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#include <pexpert/arm/protos.h>
+ 
+ 
+ #if HAS_GIC_V3
+@@ -225,37 +226,213 @@
+ #else
+ #if defined(SLA_GIC_V2)
+ #include <pexpert/device_tree.h>
++
+ vm_offset_t sla_gicd_base = 0;
+ vm_offset_t sla_gicc_base = 0;
+ uint32_t sla_vtimer_intid = SLA_VTIMER_INTID;
+ 
++static inline uint32_t
++sla_gicd_read32(uint32_t offset)
++{
++	return *(volatile uint32_t *)(sla_gicd_base + offset);
++}
++
++static inline void
++sla_gicd_write32(uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(sla_gicd_base + offset) = value;
++}
++
++static inline uint32_t
++sla_gicc_read32(uint32_t offset)
++{
++	return *(volatile uint32_t *)(sla_gicc_base + offset);
++}
++
++static inline void
++sla_gicc_write32(uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(sla_gicc_base + offset) = value;
++}
++
++uint32_t
++sla_gic_ack(void)
++{
++	return sla_gicc_read32(GICC2_IAR);
++}
++
++void
++sla_gic_eoi(uint32_t iar)
++{
++	sla_gicc_write32(GICC2_EOIR, iar);
++}
++
++void
++sla_gic_send_sgi(uint32_t sgir)
++{
++	sla_gicd_write32(GICD2_SGIR, sgir);
++}
++
++void
++sla_gic_send_self_sgi(unsigned int sgi)
++{
++	/* GICv2 SGIR: TargetListFilter 0b10 selects the requesting CPU. */
++	sla_gic_send_sgi((2U << 24) | (sgi & 0xFU));
++}
++
++uint32_t
++sla_gic_cpu_mask(void)
++{
++	/* GICD_ITARGETSR0 is banked: bits [7:0] identify this CPU interface. */
++	return sla_gicd_read32(GICD2_ITARGETSR) & 0xFFU;
++}
++
++static void
++sla_gic_distributor_init(void)
++{
++	uint32_t typer = sla_gicd_read32(GICD2_TYPER);
++	uint32_t nirqs = ((typer & 0x1FU) + 1U) * 32U;
++	uint32_t ncpu = ((typer >> 5) & 0x7U) + 1U;
++	uint32_t target_mask;
++
++	if (nirqs > 1020U) {
++		nirqs = 1020U;
++	}
++	if (ncpu > 8U) {
++		ncpu = 8U;
++	}
++	target_mask = (1U << ncpu) - 1U;
++
++	/* Disable forwarding while the distributor is programmed. */
++	sla_gicd_write32(GICD2_CTLR, 0);
++	__builtin_arm_dsb(DSB_SY);
++
++	/* TrustZone owns Group 0; assign everything we may see to Group 1. */
++	for (uint32_t irq = 0; irq < nirqs; irq += 32U) {
++		sla_gicd_write32(GICD2_IGROUPR + (irq / 8U), 0xFFFFFFFFU);
++	}
++	/* Priority 0xa0 everywhere, admitted by PMR 0xff. */
++	for (uint32_t irq = 0; irq < nirqs; irq += 4U) {
++		sla_gicd_write32(GICD2_IPRIORITYR + irq, 0xA0A0A0A0U);
++	}
++	/* Route SPIs to every implemented CPU interface. */
++	for (uint32_t irq = 32U; irq < nirqs; irq += 4U) {
++		sla_gicd_write32(GICD2_ITARGETSR + irq, target_mask * 0x01010101U);
++	}
++
++	__builtin_arm_dsb(DSB_SY);
++	/* Non-secure view: bit 0 enables Group 1 at the distributor. */
++	sla_gicd_write32(GICD2_CTLR, GICD2_CTLR_ENABLE);
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++sla_gic_cpu_init(void)
++{
++	uint32_t icfgr1;
++	uint32_t shift;
++
++	/* Banked per-CPU SGI/PPI state: all Group 1, priority 0xa0. */
++	sla_gicd_write32(GICD2_IGROUPR, 0xFFFFFFFFU);
++	for (uint32_t i = 0; i < 32U; i += 4U) {
++		sla_gicd_write32(GICD2_IPRIORITYR + i, 0xA0A0A0A0U);
++	}
++
++	/* The architected virtual timer PPI is level-sensitive. */
++	shift = (sla_vtimer_intid - 16U) * 2U;
++	icfgr1 = sla_gicd_read32(GICD2_ICFGR + 4U);
++	icfgr1 &= ~(3U << shift);
++	sla_gicd_write32(GICD2_ICFGR + 4U, icfgr1);
++
++	/* Enable this CPU's virtual timer PPI and IPI SGI. */
++	sla_gicd_write32(GICD2_ISENABLER,
++	    (1U << sla_vtimer_intid) | (1U << SLA_IPI_SGI));
++
++	/* CPU interface: admit all priorities, no binary point, Group 1 on. */
++	sla_gicc_write32(GICC2_PMR, 0xFFU);
++	sla_gicc_write32(GICC2_BPR, 0U);
++	sla_gicc_write32(GICC2_CTLR, GICC2_CTLR_ENABLE);
++
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++}
++
+ void
+ pe_init_fiq(void)
+ {
+ 	DTEntry entry;
+-	if (SecureDTFindEntry("name", "interrupt-controller", &entry) == kSuccess) {
+-		uint64_t const *reg;
++	int error;
++
++	/*
++	 * sla_gicd_base is zero only before the boot CPU has mapped the GIC.
++	 * Secondary CPUs must not call the (non-thread-safe) SecureDT routines.
++	 */
++	if (!sla_gicd_base) {
++		error = SecureDTLookupEntry(NULL, "/arm-io/interrupt-controller", &entry);
++		if (error != kSuccess) {
++			error = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
++		}
++		if (error != kSuccess) {
++			error = SecureDTFindEntry("name", "interrupt-controller", &entry);
++		}
++		if (error != kSuccess) {
++			error = SecureDTFindEntry("name", "gic", &entry);
++		}
++		if (error != kSuccess) {
++			panic("%s: cannot find GIC node in DT", __func__);
++		}
++
++		void const *prop;
+ 		unsigned int prop_size;
+-		if (SecureDTGetProperty(entry, "reg", (void const **)&reg, &prop_size) == kSuccess && prop_size >= 32) {
+-			sla_gicd_base = ml_io_map(reg[0], reg[1]);
+-			sla_gicc_base = ml_io_map(reg[2], reg[3]);
++		if (SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess) {
++			panic("%s: cannot find GIC MMIO regions in DT", __func__);
++		}
++		if (prop_size < 4 * sizeof(uint64_t)) {
++			panic("%s: GIC reg has %u bytes, expected at least 32", __func__, prop_size);
+ 		}
++
+ 		void const *timer_prop;
+-		if (SecureDTGetProperty(entry, "virtual-timer-intid", &timer_prop, &prop_size) == kSuccess && prop_size == sizeof(uint32_t)) {
+-			sla_vtimer_intid = *(uint32_t const *)timer_prop;
++		unsigned int timer_size;
++		if (SecureDTGetProperty(entry, "virtual-timer-intid", &timer_prop, &timer_size) == kSuccess) {
++			if (timer_size != sizeof(uint32_t)) {
++				panic("%s: invalid virtual-timer-intid size %u", __func__, timer_size);
++			}
++			uint32_t intid = *(uint32_t const *)timer_prop;
++			if (intid < 16U || intid >= 32U) {
++				panic("%s: virtual timer INTID %u is not a PPI", __func__, intid);
++			}
++			sla_vtimer_intid = intid;
++		}
++		kprintf("SLA GICv2: virtual timer INTID %u\n", sla_vtimer_intid);
++
++		uint64_t const *reg = (uint64_t const *)prop;
++		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
++		vm_offset_t gicd_phys;
++		vm_offset_t gicc_phys;
++
++		if (soc_base_phys != 0) {
++			gicd_phys = soc_base_phys + reg[0];
++			gicc_phys = soc_base_phys + reg[2];
++		} else {
++			gicd_phys = SLA_GICD_BASE;
++			gicc_phys = SLA_GICC_BASE;
+ 		}
++		sla_gicd_base = ml_io_map(gicd_phys, reg[1]);
++		if (!sla_gicd_base) {
++			panic("%s: cannot map GICD region", __func__);
++		}
++		sla_gicc_base = ml_io_map(gicc_phys, reg[3]);
++		if (!sla_gicc_base) {
++			panic("%s: cannot map GICC region", __func__);
++		}
++		kprintf("SLA GICv2: distributor %p cpu-interface %p\n",
++		    (void *)sla_gicd_base, (void *)sla_gicc_base);
++
++		sla_gic_distributor_init();
+ 	}
+-	if (!sla_gicd_base)  sla_gicd_base  = ml_io_map(SLA_GICD_BASE, 0x1000);
+-	if (!sla_gicc_base)  sla_gicc_base  = ml_io_map(SLA_GICC_BASE, 0x1000);
+ 
+-	/* Enable the virtual timer PPI and the IPI SGI in the distributor. */
+-	*(volatile uint32_t *)(sla_gicd_base + 0x100) = (1U << sla_vtimer_intid) | (1U << SLA_IPI_SGI);
+-	/* Priority mask: allow every priority level. */
+-	*(volatile uint32_t *)(sla_gicc_base + 0x004) = 0xf0;
+-	/* Enable the CPU interface, then the distributor. */
+-	*(volatile uint32_t *)(sla_gicc_base + 0x000) = 1;
+-	*(volatile uint32_t *)(sla_gicd_base + 0x000) = 1;
+-	__builtin_arm_isb(ISB_SY);
++	/* Banked SGI/PPI and CPU interface setup must run on every CPU. */
++	sla_gic_cpu_init();
+ }
+ #else
+ void
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -97,8 +97,35 @@
+ #define HAS_GIC_V2                1
+ #define SLA_GICD_BASE             0x0b000000ULL
+ #define SLA_GICC_BASE             0x0b002000ULL
+-#define SLA_VTIMER_INTID          19
++/*
++ * Qualcomm MSM8917 timer PPIs: secure-phys 18, phys 19, virt 20, hyp 17.
++ * XNU uses CNTV, whose PPI is INTID 16 + 4 = 20 (stock DTB confirms it).
++ */
++#define SLA_VTIMER_INTID          20
+ #define SLA_IPI_SGI               1
++
++/* GICv2 distributor registers (Arm IHI 0048B); offsets from GICD base. */
++#define GICD2_CTLR                0x000
++#define GICD2_TYPER               0x004
++#define GICD2_IGROUPR             0x080
++#define GICD2_ISENABLER           0x100
++#define GICD2_IPRIORITYR          0x400
++#define GICD2_ITARGETSR           0x800
++#define GICD2_ICFGR               0xc00
++#define GICD2_SGIR                0xf00
++
++/* Non-secure view: bit 0 of GICD_CTLR enables Group 1. */
++#define GICD2_CTLR_ENABLE         0x1
++
++/* GICv2 CPU interface registers; offsets from GICC base. */
++#define GICC2_CTLR                0x000
++#define GICC2_PMR                 0x004
++#define GICC2_BPR                 0x008
++#define GICC2_IAR                 0x00c
++#define GICC2_EOIR                0x010
++
++/* Non-secure view: bit 0 of GICC_CTLR enables Group 1. */
++#define GICC2_CTLR_ENABLE         0x1
+ #endif
+ 
+ #endif /* ! _PEXPERT_ARM64_SWEET_H */
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -39,6 +39,14 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern uint32_t sweet_vtimer_intid;
+ #endif
++#if defined(SLA_GIC_V2)
++extern uint32_t sla_vtimer_intid;
++uint32_t sla_gic_ack(void);
++void sla_gic_eoi(uint32_t iar);
++void sla_gic_send_sgi(uint32_t sgir);
++void sla_gic_send_self_sgi(unsigned int sgi);
++uint32_t sla_gic_cpu_mask(void);
++#endif
+ 
+ #ifdef PRIVATE
+ /**
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1950,9 +1950,7 @@
+ 
+ #if defined(SLA_GIC_V2)
+ 	/* SLA (MSM8917): GICv2 CPU interface is MMIO, not ICC_*_EL1. */
+-	extern vm_offset_t sla_gicc_base;
+-	extern uint32_t sla_vtimer_intid;
+-	uint32_t iar = *(volatile uint32_t *)(sla_gicc_base + 0x0c);
++	uint32_t iar = sla_gic_ack();
+ 	uint32_t intid = iar & 0x3ff;
+ #if defined(SWEET)
+ 	if (sla_fault_is_armed()) {
+@@ -1969,9 +1967,11 @@
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
++		sla_gic_eoi(iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+-		*(volatile uint32_t *)(sla_gicc_base + 0x10) = iar;
++		/* Ack before handling so an IPI raised meanwhile is not lost. */
++		sla_gic_eoi(iar);
+ 		__builtin_arm_isb(ISB_SY);
+ 		cpu_signal_handler();
+ 	} else {
+@@ -1980,8 +1980,8 @@
+ 			cdp->interrupt_handler(cdp->interrupt_target, cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub, intid);
+ 		}
++		sla_gic_eoi(iar);
+ 	}
+-	*(volatile uint32_t *)(sla_gicc_base + 0x10) = iar; /* GICC_EOIR */
+ 	__builtin_arm_isb(ISB_SY);
+ #elif defined(SWEET)
+ 	/*
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -31,7 +31,8 @@
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+-static unsigned int early_started, early_disabled, early_panicking;
++static volatile unsigned int early_started, early_disabled, early_panicking;
++static volatile uint32_t early_lock;
+ static unsigned int sla_fault_armed;
+ 
+ void
+@@ -40,6 +41,74 @@
+ unsigned int
+ sla_fault_is_armed(void) { return sla_fault_armed; }
+ 
++static inline uint64_t
++sweet_early_irq_save(void)
++{
++	uint64_t daif;
++	__asm__ volatile("mrs %0, daif\n"
++	                 "msr daifset, #0xf"
++	                 : "=r"(daif) :: "memory");
++	return daif;
++}
++
++static inline void
++sweet_early_irq_restore(uint64_t daif)
++{
++	__asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
++}
++
++static int
++sweet_early_mmu_on(void)
++{
++	uint64_t sctlr;
++	__asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
++	return (sctlr & 1ULL) != 0;
++}
++
++/*
++ * Serialize the shared row/column cursor and framebuffer writes. Before the
++ * MMU is on, early boot runs on a single CPU and exclusive monitors cannot be
++ * used on Device memory, so only take the lock once paging is enabled.
++ * Bit 63 of the returned state records whether this CPU owns the lock.
++ */
++static uint64_t
++sweet_early_lock(void)
++{
++	uint64_t daif = sweet_early_irq_save();
++	if (!sweet_early_mmu_on()) {
++		return daif;
++	}
++	while (__atomic_exchange_n(&early_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++	return daif | (1ULL << 63);
++}
++
++static uint64_t
++sweet_early_trylock(unsigned int spins)
++{
++	uint64_t daif = sweet_early_irq_save();
++	if (!sweet_early_mmu_on()) {
++		return daif;
++	}
++	for (unsigned int i = 0; i < spins; i++) {
++		if (__atomic_exchange_n(&early_lock, 1U, __ATOMIC_ACQUIRE) == 0U) {
++			return daif | (1ULL << 63);
++		}
++		__asm__ volatile("yield" ::: "memory");
++	}
++	return daif;
++}
++
++static void
++sweet_early_unlock(uint64_t state)
++{
++	if (state & (1ULL << 63)) {
++		__atomic_store_n(&early_lock, 0U, __ATOMIC_RELEASE);
++	}
++	sweet_early_irq_restore(state & 0x3ffULL);
++}
++
+ static void
+ sweet_early_clear_row(void)
+ {
+@@ -51,8 +120,8 @@
+ 	}
+ }
+ 
+-void
+-sweet_early_putc(char c)
++static void
++sweet_early_putc_unlocked(char c)
+ {
+ 	if (early_disabled) {
+ 		return;
+@@ -90,20 +159,30 @@
+ 	early_col++;
+ }
+ 
++void
++sweet_early_putc(char c)
++{
++	if (early_disabled) {
++		return;
++	}
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled) {
++		sweet_early_putc_unlocked(c);
++	}
++	sweet_early_unlock(state);
++}
++
+ static void
+ sweet_early_string(const char *s)
+ {
+ 	while (*s) {
+-		sweet_early_putc(*s++);
++		sweet_early_putc_unlocked(*s++);
+ 	}
+ }
+ 
+-void
+-sweet_early_mark(unsigned int stage, const char *label)
++static void
++sweet_early_mark_unlocked(unsigned int stage, const char *label)
+ {
+-	if (early_disabled) {
+-		return;
+-	}
+ 	/* Only the first 15 bars fit across the 720-pixel SLA panel. */
+ 	if (stage <= 14) {
+ 		uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+@@ -116,31 +195,60 @@
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_string("SWEET EARLY ");
+ 	if (stage >= 100) {
+-		sweet_early_putc((char)('0' + (stage / 100) % 10));
++		sweet_early_putc_unlocked((char)('0' + (stage / 100) % 10));
+ 	}
+ 	if (stage >= 10) {
+-		sweet_early_putc((char)('0' + (stage / 10) % 10));
++		sweet_early_putc_unlocked((char)('0' + (stage / 10) % 10));
+ 	}
+-	sweet_early_putc((char)('0' + stage % 10));
++	sweet_early_putc_unlocked((char)('0' + stage % 10));
+ 	sweet_early_string(": ");
+ 	sweet_early_string(label);
+-	sweet_early_putc('\n');
++	sweet_early_putc_unlocked('\n');
+ }
+ 
+ void
+-sweet_early_panic(const char *fmt, va_list *args)
++sweet_early_mark(unsigned int stage, const char *label)
+ {
+ 	if (early_disabled || early_panicking) {
+ 		return;
+ 	}
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled && !early_panicking) {
++		sweet_early_mark_unlocked(stage, label);
++	}
++	sweet_early_unlock(state);
++}
++
++static void
++sweet_early_panic_putc(char c)
++{
++	sweet_early_putc_unlocked(c);
++}
++
++void
++sweet_early_panic(const char *fmt, va_list *args)
++{
++	if (early_disabled) {
++		return;
++	}
++	/*
++	 * Never wait indefinitely here: another CPU may hold the console lock
++	 * while faulted. Fall back to unlocked output after a bounded spin.
++	 */
++	uint64_t state = sweet_early_trylock(200000);
++	if (early_panicking) {
++		sweet_early_unlock(state);
++		return;
++	}
+ 	early_panicking = 1;
+ 	sweet_early_string("\nSWEET EARLY PANIC: ");
+ 	va_list copy;
+ 	va_copy(copy, *args);
+-	_doprnt(fmt, &copy, sweet_early_putc, 16);
++	_doprnt(fmt, &copy, sweet_early_panic_putc, 16);
+ 	va_end(copy);
+-	sweet_early_putc('\n');
++	sweet_early_putc_unlocked('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_early_unlock(state);
+ }
+ 
+ static void
+@@ -148,7 +256,7 @@
+ {
+ 	static const char hexd[] = "0123456789abcdef";
+ 	for (int i = 28; i >= 0; i -= 4) {
+-		sweet_early_putc(hexd[(v >> i) & 0xf]);
++		sweet_early_putc_unlocked(hexd[(v >> i) & 0xf]);
+ 	}
+ }
+ 
+@@ -157,13 +265,16 @@
+ {
+ 	static const char hexd[] = "0123456789abcdef";
+ 	for (int i = 60; i >= 0; i -= 4) {
+-		sweet_early_putc(hexd[(v >> i) & 0xf]);
++		sweet_early_putc_unlocked(hexd[(v >> i) & 0xf]);
+ 	}
+ }
+ 
+ static void
+ sla_fault_print(const char *kind, uint32_t esr, uint64_t far, uint64_t elr)
+ {
++	/* Bounded trylock: the fault may have interrupted the lock holder. */
++	uint64_t state = sweet_early_trylock(200000);
++	early_panicking = 1;
+ 	early_disabled = 0;
+ 	early_started = 0;
+ 	early_row = 0;
+@@ -176,8 +287,9 @@
+ 	sla_hex64(far);
+ 	sweet_early_string(" ELR=");
+ 	sla_hex64(elr);
+-	sweet_early_putc('\n');
++	sweet_early_putc_unlocked('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_early_unlock(state);
+ }
+ 
+ /* Kernel-fault screen: draws ESR/ELR/FAR to the framebuffer and spins, before TZ can reset. */
+@@ -200,47 +312,63 @@
+ sla_irq_report(uint32_t intid, uint32_t cpsr, uint64_t elr)
+ {
+ 	static unsigned int reports;
+-	if (early_disabled || reports >= 12) {
++	if (early_disabled || early_panicking) {
+ 		return;
+ 	}
+-	reports++;
+-	sweet_early_string("\nSLA IRQ id=");
+-	sla_hex32(intid);
+-	sweet_early_string(" PSR=");
+-	sla_hex32(cpsr);
+-	sweet_early_string(" ELR=");
+-	sla_hex64(elr);
+-	__asm__ volatile("dsb sy" ::: "memory");
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled && !early_panicking && reports < 12) {
++		reports++;
++		sweet_early_string("\nSLA IRQ id=");
++		sla_hex32(intid);
++		sweet_early_string(" PSR=");
++		sla_hex32(cpsr);
++		sweet_early_string(" ELR=");
++		sla_hex64(elr);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	sweet_early_unlock(state);
+ }
+ 
+ void
+ sla_fiq_report(uint32_t cpsr, uint64_t elr)
+ {
+ 	static unsigned int reports;
+-	if (early_disabled || reports >= 12) {
++	if (early_disabled || early_panicking) {
+ 		return;
+ 	}
+-	reports++;
+-	sweet_early_string("\nSLA FIQ PSR=");
+-	sla_hex32(cpsr);
+-	sweet_early_string(" ELR=");
+-	sla_hex64(elr);
+-	__asm__ volatile("dsb sy" ::: "memory");
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled && !early_panicking && reports < 12) {
++		reports++;
++		sweet_early_string("\nSLA FIQ PSR=");
++		sla_hex32(cpsr);
++		sweet_early_string(" ELR=");
++		sla_hex64(elr);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	sweet_early_unlock(state);
+ }
+ 
+ void
+ sweet_early_relocate(uint64_t base)
+ {
+-	sweet_early_mark(8, "leaving bootstrap TTBR0");
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled && !early_panicking) {
++		sweet_early_mark_unlocked(8, "leaving bootstrap TTBR0");
++	}
+ 	early_fb = (volatile uint8_t *)(uintptr_t)base;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	sweet_early_mark(9, "kernel framebuffer VA live");
++	if (!early_disabled && !early_panicking) {
++		sweet_early_mark_unlocked(9, "kernel framebuffer VA live");
++	}
++	sweet_early_unlock(state);
+ }
+ 
+ void
+ sweet_early_disable(void)
+ {
++	uint64_t state = sweet_early_lock();
+ 	early_disabled = 1;
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_early_unlock(state);
+ }
+ #endif /* SWEET */
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -21,6 +21,14 @@
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++#if defined(SLA_GIC_V2)
++extern "C" {
++extern uint32_t sla_vtimer_intid;
++void sla_gic_send_sgi(uint32_t sgir);
++void sla_gic_send_self_sgi(unsigned int sgi);
++uint32_t sla_gic_cpu_mask(void);
++}
++#endif
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -44,6 +52,9 @@
+ 	OSDeclareDefaultStructors(SweetCPU);
+ 	const OSSymbol *cpuName = NULL;
+ 	uint32_t initialized = 0; /* release/acquire publication after initCPU sends SGI */
++#if defined(SLA_GIC_V2)
++	uint32_t gicMask = 0; /* this CPU's GICv2 CPU-interface bit (banked ITARGETSR0) */
++#endif
+ 
+ public:
+ 	static void startAll(void *arg, wait_result_t result);
+@@ -214,6 +225,13 @@
+ 		panic("SWEET CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
++#if defined(SLA_GIC_V2)
++	/* pe_init_fiq() configured this CPU's banked GIC state before initCPU. */
++	gicMask = sla_gic_cpu_mask();
++	if (gicMask == 0) {
++		panic("SWEET CPU: cpu=%u has no GIC CPU interface mask", getCPUNumber());
++	}
++#endif
+ 
+ 	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+ 
+@@ -233,6 +251,26 @@
+ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
++#if defined(SLA_GIC_V2)
++	SweetCPU *targetCPU = OSDynamicCast(SweetCPU, target);
++	if (targetCPU == NULL) {
++		panic("SWEET CPU: invalid SGI target");
++	}
++	if (targetCPU == this) {
++		__builtin_arm_dsb(DSB_ISHST);
++		sla_gic_send_self_sgi(SLA_IPI_SGI);
++		__builtin_arm_isb(ISB_SY);
++		return;
++	}
++	if (targetCPU->gicMask == 0) {
++		/* Not up yet: initCPU()'s self-SGI will drain any pending signal. */
++		return;
++	}
++	/* GICv2 SGIR: TargetListFilter 0 (list), CPUTargetList mask, SGI number. */
++	__builtin_arm_dsb(DSB_ISHST);
++	sla_gic_send_sgi((targetCPU->gicMask << 16) | SLA_IPI_SGI);
++	__builtin_arm_isb(ISB_SY);
++#else
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	unsigned int logical = target->getCPUNumber();
+ 	if (logical >= topology->num_cpus) {
+@@ -251,6 +289,7 @@
+ 	__builtin_arm_dsb(DSB_ISHST);
+ 	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
+ 	__builtin_arm_isb(ISB_SY);
++#endif
+ }
+ 
+ kern_return_t
