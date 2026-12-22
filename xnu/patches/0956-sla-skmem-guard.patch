@@ -1,0 +1,40 @@
+--- a/bsd/skywalk/mem/skmem.c
++++ b/bsd/skywalk/mem/skmem.c
+@@ -545,8 +545,21 @@
+ 		/* NOTREACHED */
+ 		__builtin_unreachable();
+ 	}
++#if defined(SLA_GIC_V2)
++	/* Guard against a bogus 4K skywalk region VA (diagnostic). */
++	printf("SLA SKMEM: sk_sys_obj=%p objsize=%u region=%p\n",
++	    sk_sys_obj, sk_sys_objsize, sk_sys_region);
++	if ((uintptr_t)sk_sys_obj < VM_MIN_KERNEL_ADDRESS ||
++	    (uintptr_t)sk_sys_obj > VM_MAX_KERNEL_ADDRESS) {
++		printf("SLA SKMEM: bad sk_sys_obj, disabling skywalk sysctls\n");
++		skmem_region_free(sk_sys_region, sk_sys_obj, NULL);
++		sk_sys_obj = NULL;
++	}
++#endif
+ 
+-	skmem_sysctl_init();
++	if (sk_sys_obj != NULL) {
++		skmem_sysctl_init();
++	}
+ }
+ 
+ static void
+@@ -573,7 +586,13 @@
+ 	if (size != NULL) {
+ 		*size = sk_sys_objsize;
+ 	}
+-
++#if defined(SLA_GIC_V2)
++	if (sk_sys_obj != NULL &&
++	    ((uintptr_t)sk_sys_obj < VM_MIN_KERNEL_ADDRESS ||
++	     (uintptr_t)sk_sys_obj > VM_MAX_KERNEL_ADDRESS)) {
++		return NULL;
++	}
++#endif
+ 	return sk_sys_obj;
+ }
+ 
