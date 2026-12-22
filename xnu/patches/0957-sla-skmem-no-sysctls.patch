@@ -1,0 +1,39 @@
+--- a/bsd/skywalk/mem/skmem.c
++++ b/bsd/skywalk/mem/skmem.c
+@@ -557,9 +557,19 @@
+ 	}
+ #endif
+ 
++#if defined(SLA_GIC_V2)
++	/* The skywalk global sysctl object is corrupted on this 4K kernel (FAR changes
++	 * every boot at _skmem_sysctl_init+0x24). Skywalk sysctls are optional for
++	 * iOS userland; drop the object and never dereference it. */
++	if (sk_sys_obj != NULL) {
++		skmem_region_free(sk_sys_region, sk_sys_obj, NULL);
++		sk_sys_obj = NULL;
++	}
++#else
+ 	if (sk_sys_obj != NULL) {
+ 		skmem_sysctl_init();
+ 	}
++#endif
+ }
+ 
+ static void
+@@ -587,13 +597,10 @@
+ 		*size = sk_sys_objsize;
+ 	}
+ #if defined(SLA_GIC_V2)
+-	if (sk_sys_obj != NULL &&
+-	    ((uintptr_t)sk_sys_obj < VM_MIN_KERNEL_ADDRESS ||
+-	     (uintptr_t)sk_sys_obj > VM_MAX_KERNEL_ADDRESS)) {
+-		return NULL;
+-	}
+-#endif
++	return NULL;
++#else
+ 	return sk_sys_obj;
++#endif
+ }
+ 
+ /* for VM stats */
