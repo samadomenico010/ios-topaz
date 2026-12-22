@@ -1,0 +1,28 @@
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -21,6 +21,11 @@
+ int
+ sweet_cpufreq_max(void)
+ {
++#if defined(SLA_GIC_V2)
++	/* SLA (MSM8917): topaz's 0x0f523000 SM6225 cpufreq-hw block does not exist;
++	 * touching it hangs the bus. Stay at the boot clock (no XNU cpufreq driver). */
++	return 0;
++#endif
+ 	int on = 1;
+ 	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
+ 	if (!on) {
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -442,7 +442,11 @@
+ 	sweet_early_status(1, "SB:cpufreq");
+ 	(void)sweet_cpufreq_max();
+ 	sweet_early_status(1, "SB:cpufreq ok");
++#if defined(SLA_GIC_V2)
++	int real = 0;   /* SLA: skip topaz QUP0 SE1 I2C gauge; static battery fallback */
++#else
+ 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
++#endif
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	sweet_early_status(1, "SB:i2c1");
+ 	fReal = real == 1 && sweet_i2c1_init() == 0;
