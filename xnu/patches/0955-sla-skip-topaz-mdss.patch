@@ -1,0 +1,76 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -188,9 +188,9 @@
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	/* topaz direct MDP scanout (VIG0 / CTL0 from TopazGpuW disp.c) */
+-	volatile uint32_t *fVig0;
+-	volatile uint32_t *fCtl0;
+-	volatile uint32_t *fIntf1;      /* INTF_1 (DSI0) timing engine: refresh diagnostics */
++	volatile uint32_t *fVig0 = NULL;
++	volatile uint32_t *fCtl0 = NULL;
++	volatile uint32_t *fIntf1 = NULL; /* INTF_1 (DSI0) timing engine: refresh diagnostics */
+ 	uint32_t      fIntfFrames;
+ 	/* boot-arg sweetfb_lock=1: the vsync timer follows the panel (vsyncNext) */
+ 	bool          fVLock;
+@@ -385,11 +385,19 @@
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++#if !defined(SLA_GIC_V2)
++	/* SM6225 DPU/DSI0 registers do not exist on MSM8917 (MDSS is at 0x01a00000);
++	 * reading 0x05e94004 raises a synchronous external abort. LK's continuous
++	 * splash panel is already up, so keep all MDSS pointers NULL and write the
++	 * 24-bpp shadow straight to the splash framebuffer via flushPanel(). */
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
++#endif
+ 	topaz_adreno_init();
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
++#if !defined(SLA_GIC_V2)
+ 	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
++#endif
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+@@ -432,7 +440,9 @@
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
++#if !defined(SLA_GIC_V2)
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
++#endif
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
+@@ -648,6 +658,9 @@
+ uint32_t
+ AppleCLCD::vsyncNext(void)
+ {
++	if (fIntf1 == NULL) {
++		return 16667;
++	}
+ 	volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 	uint64_t now = mach_absolute_time();
+ 	uint32_t frames = r[0x0ac / 4];
+@@ -942,7 +955,7 @@
+ 		sweet_hold_set(dropped, false);
+ 		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
+ 		present(rec);
+-		for (int t = 0; t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
++		for (int t = 0; fCtl0 != NULL && t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+ 			IODelay(100);                           /* until the MDP has latched it */
+ 		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+@@ -982,6 +995,11 @@
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+ {
++	if (fVig0 == NULL || fCtl0 == NULL) {
++		fScanPhys = pa;
++		fScanStride = stride;
++		return;
++	}
+ 	fVig0[0x14 / 4] = (uint32_t)pa;
+ 	fVig0[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
