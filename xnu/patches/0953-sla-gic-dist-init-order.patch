@@ -1,0 +1,41 @@
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -230,6 +230,7 @@
+ vm_offset_t sla_gicd_base = 0;
+ vm_offset_t sla_gicc_base = 0;
+ uint32_t sla_vtimer_intid = SLA_VTIMER_INTID;
++static volatile int sla_gic_dist_ready;
+ 
+ static inline uint32_t
+ sla_gicd_read32(uint32_t offset)
+@@ -364,10 +365,11 @@
+ 	int error;
+ 
+ 	/*
+-	 * sla_gicd_base is zero only before the boot CPU has mapped the GIC.
+-	 * Secondary CPUs must not call the (non-thread-safe) SecureDT routines.
++	 * Only the boot CPU calls SecureDT and initialises the distributor.
++	 * Secondaries must wait for the distributor to be enabled before touching
++	 * their banked SGI/PPI state, otherwise their interrupts never fire.
+ 	 */
+-	if (!sla_gicd_base) {
++	if (!__atomic_load_n(&sla_gic_dist_ready, __ATOMIC_ACQUIRE)) {
+ 		error = SecureDTLookupEntry(NULL, "/arm-io/interrupt-controller", &entry);
+ 		if (error != kSuccess) {
+ 			error = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
+@@ -429,6 +431,15 @@
+ 		    (void *)sla_gicd_base, (void *)sla_gicc_base);
+ 
+ 		sla_gic_distributor_init();
++		__atomic_store_n(&sla_gic_dist_ready, 1, __ATOMIC_RELEASE);
++	} else {
++		unsigned int spins = 0;
++		while (!sla_gicd_base || !sla_gicc_base) {
++			if (++spins > 10000000U) {
++				panic("%s: timed out waiting for GIC distributor init", __func__);
++			}
++			__asm__ volatile("yield" ::: "memory");
++		}
+ 	}
+ 
+ 	/* Banked SGI/PPI and CPU interface setup must run on every CPU. */

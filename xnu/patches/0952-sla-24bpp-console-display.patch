@@ -1,0 +1,392 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -714,20 +714,40 @@
+ extern unsigned char iso_font[256 * 16];
+ 
+ #define FBCON_SCALE     2
+-#define FBCON_FG        0xffffffffu
+-#define FBCON_BG        0xff000000u
++#define FBCON_FG_R      0xffu
++#define FBCON_FG_G      0xffu
++#define FBCON_FG_B      0xffu
++#define FBCON_BG_R      0x00u
++#define FBCON_BG_G      0x00u
++#define FBCON_BG_B      0x00u
+ 
+-static volatile uint32_t *fbcon_base;
++/* SLA: 24-bpp packed B,G,R continuous splash (720x1280, stride 2160). */
++static volatile uint8_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
++static uint32_t fbcon_quiet;
++
++void sla_fbcon_handoff(void);
++
++void
++sla_fbcon_handoff(void)
++{
++	uint32_t keep = 0;
++	if (!PE_parse_boot_argn("slafbcon", &keep, sizeof(keep)) || keep == 0) {
++		fbcon_quiet = 1;
++	}
++}
+ 
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+ 	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
+-		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++		volatile uint8_t *line = fbcon_base + y * fbcon_stride;
+ 		for (uint32_t x = 0; x < fbcon_width; x++) {
+-			line[x] = FBCON_BG;
++			uint32_t px = x * 3;
++			line[px + 0] = FBCON_BG_B;
++			line[px + 1] = FBCON_BG_G;
++			line[px + 2] = FBCON_BG_R;
+ 		}
+ 	}
+ }
+@@ -761,6 +781,9 @@
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	if (fbcon_quiet) {
++		return;
++	}
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
+@@ -776,11 +799,17 @@
+ 	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+-			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++			volatile uint8_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * fbcon_stride;
+ 			for (uint32_t gx = 0; gx < 8; gx++) {
+-				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
++				int bit = (glyph[gy] & (1u << gx)) != 0;
++				uint8_t r = bit ? FBCON_FG_R : FBCON_BG_R;
++				uint8_t g = bit ? FBCON_FG_G : FBCON_BG_G;
++				uint8_t b = bit ? FBCON_FG_B : FBCON_BG_B;
+ 				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+-					line[gx * FBCON_SCALE + sx] = px;
++					uint32_t px = (x0 + gx * FBCON_SCALE + sx) * 3;
++					line[px + 0] = b;
++					line[px + 1] = g;
++					line[px + 2] = r;
+ 				}
+ 			}
+ 		}
+@@ -831,11 +860,16 @@
+ 	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
+ 		fbcon_stride = *val;
+ 	}
+-	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
++	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 3) {
++		return;
++	}
++	/* Diagnostic boots (slafault=1) keep the early FB console; avoid two writers. */
++	uint32_t slafault = 0;
++	if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault != 0) {
+ 		return;
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+-	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++	fbcon_base = (volatile uint8_t *)ml_io_map_wcomb(reg[0], reg[1]);
+ 	sweet_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -548,7 +548,8 @@
+ 			sla_fault_arm();
+ 		}
+ 	}
+-	if (serial_exists) {
++	/* Keep the early FB console alive in slafault=1 diagnostic boots (no fbcon). */
++	if (serial_exists && !sla_fault_is_armed()) {
+ 		sweet_early_disable();
+ 	}
+ 
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,9 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++#if defined(SLA_GIC_V2)
++extern "C" void sla_fbcon_handoff(void); /* pexpert/arm/pe_serial.c */
++#endif
+ extern "C" void sweet_console_retarget(vm_offset_t va);   /* osfmk/console/video_console.c */
+ extern "C" void (*sweet_console_show_hook)(void);
+ extern "C" void topaz_modem_init(void);
+@@ -110,8 +113,6 @@
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
+-extern "C" void sweet_early_status(unsigned int slot, const char *text);
+-
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -167,6 +168,14 @@
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++#if defined(SLA_GIC_V2)
++	/* SLA 24-bpp panel: fPixels/fRowBytes are the 32-bpp shadow, these the panel. */
++	uint32_t      fPanelBpp = 4;
++	uintptr_t     fPanel = 0;
++	uint32_t      fPanelRowBytes = 0;
++	IOMemoryMap  *fPanelMap = NULL;
++	void flushPanel(const uint8_t *src);
++#endif
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+@@ -311,27 +320,36 @@
+ {
+ 	PE_Video video;
+ 
+-	sweet_early_status(1, "CLCD:base");
+ 	if (!IOService::start(provider)) {
+-		sweet_early_status(1, "CLCD:base FAIL");
+ 		return false;
+ 	}
+-	sweet_early_status(1, "CLCD:modem");
+ 	topaz_modem_init();
+-	sweet_early_status(1, "CLCD:audio");
+ 	topaz_audio_init();
+-	sweet_early_status(1, "CLCD:amfi");
+ 	sweet_amfi_service_init();
+-	sweet_early_status(1, "CLCD:busy");
+ 	sweet_busy_init();
+-	sweet_early_status(1, "CLCD:console");
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
++#if defined(SLA_GIC_V2)
++	/*
++	 * SLA continuous splash is 24-bpp packed B,G,R (720x1280, stride 2160).
++	 * Userland and the layer copies work on a 32-bpp cached shadow; flushPanel()
++	 * packs it into the real panel memory after every flip/present.
++	 */
++	if (fPhys != 0 && (video.v_depth == 24 || fRowBytes < fWidth * 4) && fRowBytes >= fWidth * 3) {
++		IOMemoryDescriptor *pm = IOMemoryDescriptor::withPhysicalAddress(fPhys,
++		    round_page((uint64_t)fRowBytes * fHeight), kIODirectionInOut);
++		fPanelMap = pm != NULL ? pm->map(kIOMapWriteCombineCache) : NULL;
++		OSSafeReleaseNULL(pm);
++		fPanel = fPanelMap != NULL ? (uintptr_t)fPanelMap->getVirtualAddress() : 0;
++		fPanelRowBytes = fRowBytes;
++		fRowBytes = fWidth * 4;
++		fPanelBpp = 3;
++	}
++#endif
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
+-		sweet_early_status(1, "CLCD:no fb");
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+@@ -346,34 +364,31 @@
+ 	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+-	sweet_early_status(1, "CLCD:surface");
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
++#if defined(SLA_GIC_V2)
++	if (fPanelBpp == 3) {
++		fSurface = fPanel != 0 ? sweet_surface_create_buffer(fWidth, fHeight, SWEET_FB_FORMAT_BGRA) : NULL;
++	} else
++#endif
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+-	sweet_early_status(1, "CLCD:workloop");
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+-		sweet_early_status(1, "CLCD:setup FAIL");
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
+-	sweet_early_status(1, "CLCD:vsync");
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+-		sweet_early_status(1, "CLCD:vsync FAIL");
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	sweet_early_status(1, "CLCD:mmio");
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+-	sweet_early_status(1, "CLCD:gpu");
+ 	topaz_adreno_init();
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
+-	sweet_early_status(1, "CLCD:dsi");
+ 	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+@@ -406,7 +421,6 @@
+ 		OSSafeReleaseNULL(bl);
+ 	}
+ 	uint32_t accelOn = 1;
+-	sweet_early_status(1, "CLCD:accel");
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+@@ -418,7 +432,6 @@
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
+-	sweet_early_status(1, "CLCD:mdp");
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+@@ -474,7 +487,6 @@
+ 	fVLock = PE_parse_boot_argn("sweetfb_lock", &lock, sizeof(lock)) && lock != 0 && fIntf1 != NULL && fVTotal > 100;
+ 	fPanelUS = 8333;
+ 	IOLog("SWEET FB: vsync %s the panel (%u lines a frame)\n", fVLock ? "follows" : "does not follow", fVTotal);
+-	sweet_early_status(1, "CLCD:present");
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 	uint32_t sync = 0;
+ 	if (!(PE_parse_boot_argn("sweetfb_sync", &sync, sizeof(sync)) && sync != 0) && (fQLock = IOLockAlloc()) != NULL) {
+@@ -488,16 +500,19 @@
+ 		}
+ 	}
+ 
+-	sweet_early_status(1, "CLCD:publish");
+ 	publishModes();
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+-	sweet_early_status(1, "CLCD:register");
+ 	registerService();
+-	sweet_early_status(1, "CLCD:done");
+-	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++#if defined(SLA_GIC_V2)
++	if (fPanelBpp == 3) {
++		sla_fbcon_handoff();
++	}
++#endif
++	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u%s\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH,
++	    fPanelBpp == 3 ? ", panel 24 bpp" : "");
+ 	return true;
+ }
+ 
+@@ -1239,9 +1254,43 @@
+ 	uint32_t idx = fFlipIdx ^ 1;
+ 	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
++#if defined(SLA_GIC_V2)
++	if (fPanelBpp == 3) {
++		flushPanel((const uint8_t *)fFlip[idx]->getBytesNoCopy());
++	}
++#endif
+ 	fFlipIdx = idx;
+ }
+ 
++#if defined(SLA_GIC_V2)
++/* 32-bpp shadow (B,G,R,X) to the 24-bpp panel (B,G,R); four pixels into three words. */
++void
++AppleCLCD::flushPanel(const uint8_t *src)
++{
++	if (src == NULL || fPanel == 0) {
++		return;
++	}
++	for (uint32_t y = 0; y < fHeight; y++) {
++		const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * fRowBytes);
++		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++		uint32_t x = 0;
++		for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
++			uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
++			uint32_t p2 = s[2] & 0xffffff, p3 = s[3] & 0xffffff;
++			d[0] = p0 | p1 << 24;
++			d[1] = p1 >> 8 | p2 << 16;
++			d[2] = p2 >> 16 | p3 << 8;
++		}
++		volatile uint8_t *db = (volatile uint8_t *)d;
++		for (; x < fWidth; x++, s++) {
++			*db++ = (uint8_t)*s;
++			*db++ = (uint8_t)(*s >> 8);
++			*db++ = (uint8_t)(*s >> 16);
++		}
++	}
++}
++#endif
++
+ void
+ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ {
+@@ -1458,6 +1507,11 @@
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
+ 	}
++#if defined(SLA_GIC_V2)
++	else if (fPanelBpp == 3) {
++		flushPanel((const uint8_t *)fPixels);
++	}
++#endif
+ }
+ 
+ bool
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -466,6 +466,39 @@
+ 	return s;
+ }
+ 
++#if defined(SLA_GIC_V2)
++SweetSurface *
++sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelFormat)
++{
++	SweetSurface *s = sweet_surface_alloc();
++	if (s == NULL) {
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = width * 4;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = (uint32_t)sweet_round_upage(s->bytesPerRow * height);
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++	if (mem == NULL) {
++		s->release();
++		return NULL;
++	}
++	OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++	bzero(mem->getBytesNoCopy(), s->allocSize);
++	s->memory = mem;
++	s->mapCache = kIOMapDefaultCache;
++	if (!sweet_surface_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++#endif /* SLA_GIC_V2 */
++
+ mach_port_name_t
+ sweet_surface_port_in_task(SweetSurface *s, task_t task)
+ {
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -67,6 +67,11 @@
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++#if defined(SLA_GIC_V2)
++/* Cached 32-bpp shadow of SLA's 24-bpp panel (AppleCLCD::flushPanel). */
++SweetSurface *sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelFormat);
++#endif
++
+ /*
+  * topaz scanout pool: physically contiguous low memory (below 4 GiB, unused by
+  * xnu, which runs in the upper DDR bank) so the MDP can fetch a surface

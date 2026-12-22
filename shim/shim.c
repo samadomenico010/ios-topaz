@@ -2,8 +2,8 @@
  * Milestone 2: one boot answers the questions that decide the XNU port.
  *   - CPU feature registers (16K granule, GIC sysreg interface)
  *   - PSCI/SMCCC version and which PSCI calls the Qualcomm TZ offers
- *   - SMP: PSCI CPU_ON for the 7 secondaries, each reports its MPIDR
- *   - GICv3 Group 1 IRQ from the virtual timer (INTID 19 on Qualcomm)
+ *   - SMP: PSCI CPU_ON for the 3 SLA secondaries, each reports its MPIDR
+ *   - GICv2 Group 1 IRQ from the virtual timer (INTID 20 on MSM8917)
  * Any unexpected exception paints a blue panic screen.
  */
 #include <stdint.h>
@@ -34,7 +34,7 @@
 #define GICR_ISPENDR0		(GICR_SGI + 0x200)
 #define GICR_ISACTIVER0		(GICR_SGI + 0x300)
 #define GICR_ICFGR1		(GICR_SGI + 0xc04)
-#define VTIMER_INTID		19	/* DT: <GIC_PPI 3 ...>, not the usual 27 */
+#define VTIMER_INTID		20	/* SLA DT: virtual timer PPI 16+4 = 20 */
 #define PTIMER_INTID		18	/* DT: <GIC_PPI 2 ...> */
 #define SGI_INTID		1
 
@@ -63,8 +63,8 @@ static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 extern char secondary_entry[];
 
 static const char *stage;	/* set at runtime: no absolute pointers in data */
-/* SLA: single A53 cluster, CPU0-3 at MPIDR 0x0-0x3 (no 0x100 gold cluster) */
-static inline uint64_t cpu_mpidr(int i) { return (uint64_t)i; }
+/* SLA: single A53 cluster, MPIDR 0x100-0x103 (Aff1=1, matching the XNU CPU ADT) */
+static inline uint64_t cpu_mpidr(int i) { return 0x100ULL + (uint64_t)i; }
 
 static volatile uint64_t sec_mpidr[NR_CPUS];
 static volatile uint64_t sec_probe[4];	/* CPU1 redistributor write test */

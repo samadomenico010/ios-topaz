@@ -183,11 +183,12 @@ mmc_poll(volatile uint32_t *reg, uint32_t mask, uint32_t want, uint32_t ms)
 {
 	uint64_t end = deadline_ms(ms);
 	for (;;) {
+		bool late = mach_absolute_time() > end; /* before the read (ios-kugo 0100) */
 		uint32_t v = *reg;
 		if ((v & mask) == want) {
 			return 0;
 		}
-		if (mach_absolute_time() > end) {
+		if (late) {
 			vm.err = v;
 			return ETIMEDOUT;
 		}
@@ -202,6 +203,9 @@ wait_int(uint32_t mask, uint32_t ms)
 {
 	uint64_t end = deadline_ms(ms);
 	for (;;) {
+		/* Check the deadline before the status read so a transfer that finished
+		 * during preemption is not falsely reported as timed out (ios-kugo 0100). */
+		bool late = mach_absolute_time() > end;
 		uint32_t s = hc_rd(INTSTS);
 		if (s & INT_ERR) {
 			vm.err = s;
@@ -211,7 +215,7 @@ wait_int(uint32_t mask, uint32_t ms)
 			hc_wr(INTSTS, s & mask);
 			return 0;
 		}
-		if (mach_absolute_time() > end) {
+		if (late) {
 			vm.err = s | 0x8000u;           /* bit 15 without error bits: our own timeout */
 			return ETIMEDOUT;
 		}
@@ -374,9 +378,52 @@ fail:
 #undef STEP
 }
 
-/* n (1..MAX_SECTORS) sectors at lba into the bounce buffer */
+/*
+ * After recover(): bring the card back to the transfer state. A data command
+ * that failed half way leaves it in data (5) or receive (6), where it ignores
+ * CMD17/18 until a CMD12 (ios-kugo 0100).
+ */
+static int
+mmc_resync(void)
+{
+	uint64_t end = deadline_ms(500);
+	int st = -1;
+	for (int i = 0;; i++) {
+		bool late = mach_absolute_time() > end;
+		st = mmc_state();
+		if (st == 4) {
+			return 0;
+		}
+		if ((st == 5 || st == 6 || st < 0) && i < 3) {
+			if (mmc_cmd(12, 0, F_R1B, 0, 0)) {
+				recover();
+			}
+		}
+		if (late) {
+			break;
+		}
+		delay(1000);
+	}
+	printf("SLA MMC: card stuck in state %d after an error\n", st);
+	return EIO;
+}
+
+/* n (1..MAX_SECTORS) sectors at lba into the bounce buffer; one retry after resync */
+static int mmc_read_once(uint64_t lba, uint32_t n);
+
 static int
 mmc_read_sectors(uint64_t lba, uint32_t n)
+{
+	int error = mmc_read_once(lba, n);
+	if (error && error != EINVAL && !mmc_resync()) {
+		error = mmc_read_once(lba, n);
+		printf("SLA MMC: read retry at 0x%llx %s\n", lba, error ? "failed" : "ok");
+	}
+	return error;
+}
+
+static int
+mmc_read_once(uint64_t lba, uint32_t n)
 {
 	if (lba > UINT32_MAX || n == 0 || n > MAX_SECTORS) {
 		return EINVAL;
