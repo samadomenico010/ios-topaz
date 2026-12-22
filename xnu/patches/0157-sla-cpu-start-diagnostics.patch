@@ -1,0 +1,569 @@
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -20,6 +20,7 @@
+ extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
+ extern "C" int sweet_i2c1_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
+ extern "C" int sweet_i2c1_write(uint8_t addr, uint8_t reg, uint8_t val);
++extern "C" void sweet_early_status(unsigned int slot, const char *text);
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -432,16 +433,26 @@
+ bool
+ SweetBattery::start(IOService *provider)
+ {
++	sweet_early_status(1, "SB:base enter");
+ 	if (!IOPMPowerSource::start(provider)) {
++		sweet_early_status(1, "SB:base FAIL");
+ 		return false;
+ 	}
++	sweet_early_status(1, "SB:base ok");
++	sweet_early_status(1, "SB:cpufreq");
+ 	(void)sweet_cpufreq_max();
++	sweet_early_status(1, "SB:cpufreq ok");
+ 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
++	sweet_early_status(1, "SB:i2c1");
+ 	fReal = real == 1 && sweet_i2c1_init() == 0;
++	sweet_early_status(1, "SB:i2c1 ok");
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
++	sweet_early_status(1, "SB:poll");
+ 	poll();
++	sweet_early_status(1, "SB:poll ok");
+ 	if (fReal) {
++		sweet_early_status(1, "SB:timer");
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+@@ -450,11 +461,14 @@
+ 			fTimer->setTimeoutMS(10000);
+ 		} else {
+ 			fReal = false;
++			sweet_early_status(1, "SB:poll fallback");
+ 			poll();
+ 			IOLog("SWEET BATTERY: timer unavailable; static fallback\n");
+ 		}
+ 	}
++	sweet_early_status(1, "SB:register");
+ 	registerService();
++	sweet_early_status(1, "SB:done");
+ 	return true;
+ }
+ 
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -21,6 +21,7 @@
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++extern "C" void sweet_early_status(unsigned int slot, const char *text);
+ #if defined(SLA_GIC_V2)
+ extern "C" {
+ extern uint32_t sla_vtimer_intid;
+@@ -77,17 +78,43 @@
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
+ 	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++	const bool have_reg = (reg != NULL && reg->getLength() == sizeof(uint32_t));
++	uint32_t phys_id = 0;
+ 
+-	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
+-	    logical->unsigned32BitValue() >= topology->num_cpus) {
+-		sweet_early_mark(69, "SweetCPU start bad props");
+-		return false;
++	if (have_reg) {
++		phys_id = *(const uint32_t *)reg->getBytesNoCopy();
+ 	}
+-	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
+-	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+-		sweet_early_mark(70, "SweetCPU start regmismatch");
++	const bool boot_phys = have_reg && topology != NULL && topology->boot_cpu != NULL &&
++	    phys_id == topology->boot_cpu->phys_id;
++	if (boot_phys) {
++		sweet_early_status(0, "C0:start enter");
++	}
++	/*
++	 * cpus=N leaves the other DT CPU nodes published without a
++	 * logical-cpu-id. They are not part of this boot's topology; ignore
++	 * them quietly instead of treating them as failed CPU candidates.
++	 */
++	if (have_reg && topology != NULL && ml_get_cpu_number(phys_id) < 0) {
+ 		return false;
+ 	}
++	if (logical == NULL || !have_reg || topology == NULL ||
++	    logical->unsigned32BitValue() >= topology->num_cpus) {
++		sweet_early_status(0, "C0:BAD PROPS");
++		panic("SWEET CPU: bad props boot=%d phys=0x%x reglen=%u logical=%p num=%u",
++		    boot_phys ? 1 : 0, phys_id, reg ? reg->getLength() : 0,
++		    logical, topology ? topology->num_cpus : 0);
++	}
++	const uint32_t logical_id = logical->unsigned32BitValue();
++	const ml_topology_cpu_t *cpu = &topology->cpus[logical_id];
++	if (phys_id != cpu->phys_id) {
++		sweet_early_status(0, "C0:REG MISMATCH");
++		panic("SWEET CPU: reg mismatch logical=%u reg=0x%x topo=0x%x",
++		    logical_id, phys_id, cpu->phys_id);
++	}
++	const bool is_boot = (cpu == topology->boot_cpu);
++	if (is_boot) {
++		sweet_early_status(0, "C0:props ok");
++	}
+ 	/* topaz (SM6225): MPIDR Aff1 = cluster, Aff0 = core: 0x0-0x3 A53, 0x100-0x103 A73 */
+ 	if ((cpu->phys_id >> 8) > 1 || (cpu->phys_id & 0xff) > 3 ||
+ 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+@@ -96,11 +123,19 @@
+ 	}
+ 	if (!IOCPU::start(provider)) {
+ 		sweet_early_mark(71, "SweetCPU start IOCPU fail");
++		if (is_boot) {
++			sweet_early_status(0, "C0:IOCPU FAIL");
++			panic("SWEET CPU: boot IOCPU::start failed");
++		}
+ 		return false;
+ 	}
+ 	cpuName = OSSymbol::withCStringNoCopy("Kryo 260");
+ 	if (cpuName == NULL) {
+ 		sweet_early_mark(72, "SweetCPU start name fail");
++		if (is_boot) {
++			sweet_early_status(0, "C0:NAME FAIL");
++			panic("SWEET CPU: cannot create CPU name symbol");
++		}
+ 		return false;
+ 	}
+ 	setCPUNumber(cpu->cpu_id);
+@@ -124,19 +159,24 @@
+ 		panic("SWEET CPU: PMI routing is not implemented");
+ 	}
+ 
+-	registerService();
++	/* Publish the CPU before registerService()/startAll() can be observed. */
+ 	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
+ 	__atomic_add_fetch(&sweet_cpus_registered, 1, __ATOMIC_ACQ_REL);
++	if (is_boot) {
++		sweet_early_status(0, "C0:registered");
++	}
+ 	sweet_early_mark(73, "SweetCPU start registered");
+-	if (cpu == topology->boot_cpu) {
++	if (is_boot) {
+ 		thread_t thread;
+ 		result = kernel_thread_start(&SweetCPU::startAll, NULL, &thread);
+ 		if (result != KERN_SUCCESS) {
+ 			panic("SWEET CPU: cannot create startup thread: %d", result);
+ 		}
+ 		thread_deallocate(thread);
++		sweet_early_status(0, "C0:startAll spawned");
+ 		sweet_early_mark(74, "SweetCPU startAll spawned");
+ 	}
++	registerService();
+ 	return true;
+ }
+ 
+@@ -145,6 +185,7 @@
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ {
+ 	sweet_early_mark(75, "SweetCPU startAll enter");
++	sweet_early_status(0, "C0:startAll enter");
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	uint32_t requested = 1;
+ 	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
+@@ -154,6 +195,7 @@
+ 	uint64_t deadline;
+ 	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
+ 	sweet_early_mark(76, "SweetCPU startAll wait regs");
++	sweet_early_status(0, "C0:wait regs");
+ 	while (__atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
+ 		if (mach_absolute_time() > deadline) {
+ 			for (unsigned int i = 0; i < topology->num_cpus; i++) {
+@@ -166,6 +208,7 @@
+ 		IOSleep(1);
+ 	}
+ 	sweet_early_mark(77, "SweetCPU startAll all regs");
++	sweet_early_status(0, "C0:all regs");
+ 	/*
+ 	 * topaz: the ADT lists only the A73 (gold) cores and the shim boots xnu
+ 	 * on gold CPU 0x100 (the silver cluster has no 16K granule).
+@@ -177,6 +220,7 @@
+ 	sweet_early_mark(78, "SweetCPU startAll proc loop");
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
++		sweet_early_status(0, "C0:processor_start");
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+ 		if (kr != KERN_SUCCESS) {
+ 			panic("SWEET CPU: cpu=%u processor_start failed: %d", i, kr);
+@@ -185,6 +229,7 @@
+ 		/* processor_start() is asynchronous for secondaries in this XNU. */
+ 		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
+ 		sweet_early_mark(80, "SweetCPU startAll wait alive");
++		sweet_early_status(0, "C0:wait alive");
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+@@ -195,6 +240,7 @@
+ 			IOSleep(1);
+ 		}
+ 		sweet_early_mark(81, "SweetCPU startAll alive");
++		sweet_early_status(0, "C0:alive");
+ 		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
+ 		    i, topology->cpus[i].phys_id);
+ 	}
+@@ -202,9 +248,11 @@
+ 	ml_cpu_init_completed();
+ 	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
+ 	sweet_early_mark(82, "SweetCPU startAll init done");
++	sweet_early_status(0, "C0:init done");
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	sweet_early_mark(83, "SweetCPU startAll max_cpus");
++	sweet_early_status(0, "C0:MAXCPUS SET");
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
+ 	thread_terminate(current_thread());
+@@ -225,6 +273,9 @@
+ 		panic("SWEET CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
++	if (getCPUNumber() == 0) {
++		sweet_early_status(0, "C0:initCPU enter");
++	}
+ #if defined(SLA_GIC_V2)
+ 	/* pe_init_fiq() configured this CPU's banked GIC state before initCPU. */
+ 	gicMask = sla_gic_cpu_mask();
+@@ -241,11 +292,17 @@
+ 	signalCPU(this);
+ 	setCPUState(kIOCPUStateRunning);
+ 	sweet_early_mark(85, "SweetCPU initCPU signaled");
++	if (getCPUNumber() == 0) {
++		sweet_early_status(0, "C0:initCPU signaled");
++	}
+ 	kprintf("SWEET CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
+ 	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
+ 	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
+ 	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+ 	sweet_early_mark(86, "SweetCPU initCPU done");
++	if (getCPUNumber() == 0) {
++		sweet_early_status(0, "C0:initCPU done");
++	}
+ }
+ 
+ void
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -110,6 +110,8 @@
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
++extern "C" void sweet_early_status(unsigned int slot, const char *text);
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -309,19 +311,27 @@
+ {
+ 	PE_Video video;
+ 
++	sweet_early_status(1, "CLCD:base");
+ 	if (!IOService::start(provider)) {
++		sweet_early_status(1, "CLCD:base FAIL");
+ 		return false;
+ 	}
++	sweet_early_status(1, "CLCD:modem");
+ 	topaz_modem_init();
++	sweet_early_status(1, "CLCD:audio");
+ 	topaz_audio_init();
++	sweet_early_status(1, "CLCD:amfi");
+ 	sweet_amfi_service_init();
++	sweet_early_status(1, "CLCD:busy");
+ 	sweet_busy_init();
++	sweet_early_status(1, "CLCD:console");
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++		sweet_early_status(1, "CLCD:no fb");
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+@@ -336,26 +346,34 @@
+ 	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	sweet_early_status(1, "CLCD:surface");
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	sweet_early_status(1, "CLCD:workloop");
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++		sweet_early_status(1, "CLCD:setup FAIL");
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
++	sweet_early_status(1, "CLCD:vsync");
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++		sweet_early_status(1, "CLCD:vsync FAIL");
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++	sweet_early_status(1, "CLCD:mmio");
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
++	sweet_early_status(1, "CLCD:gpu");
+ 	topaz_adreno_init();
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
++	sweet_early_status(1, "CLCD:dsi");
+ 	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+@@ -388,6 +406,7 @@
+ 		OSSafeReleaseNULL(bl);
+ 	}
+ 	uint32_t accelOn = 1;
++	sweet_early_status(1, "CLCD:accel");
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+@@ -399,6 +418,7 @@
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
++	sweet_early_status(1, "CLCD:mdp");
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+@@ -454,6 +474,7 @@
+ 	fVLock = PE_parse_boot_argn("sweetfb_lock", &lock, sizeof(lock)) && lock != 0 && fIntf1 != NULL && fVTotal > 100;
+ 	fPanelUS = 8333;
+ 	IOLog("SWEET FB: vsync %s the panel (%u lines a frame)\n", fVLock ? "follows" : "does not follow", fVTotal);
++	sweet_early_status(1, "CLCD:present");
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 	uint32_t sync = 0;
+ 	if (!(PE_parse_boot_argn("sweetfb_sync", &sync, sizeof(sync)) && sync != 0) && (fQLock = IOLockAlloc()) != NULL) {
+@@ -467,11 +488,14 @@
+ 		}
+ 	}
+ 
++	sweet_early_status(1, "CLCD:publish");
+ 	publishModes();
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	sweet_early_status(1, "CLCD:register");
+ 	registerService();
++	sweet_early_status(1, "CLCD:done");
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -66,6 +66,7 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++extern "C" void sweet_early_status(unsigned int slot, const char *text);
+ #endif
+ 
+ #define kShutdownTimeout    30 //in secs
+@@ -1745,6 +1746,9 @@
+ 			assert(logical_id_added_to_ioreg == true);
+ 			logical_id_added_to_ioreg = nub->setProperty("logical-cluster-id", logical_cluster_id, 32U);
+ 			assert(logical_id_added_to_ioreg == true);
++			if (logical_cpu_id == 0) {
++				sweet_early_status(0, "C0:nub ready");
++			}
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			sweet_early_mark(198, "createNubs cpu register");
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -69,6 +69,7 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern "C" void sweet_early_mark(unsigned int stage, const char *label);
++extern "C" void sweet_early_status(unsigned int slot, const char *text);
+ #endif
+ 
+ #define LOG kprintf
+@@ -4905,10 +4906,19 @@
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	const char *sweetClass = (service != NULL && service->getMetaClass() != NULL) ?
++	    service->getMetaClass()->getClassName() : "?";
++	const char *sweetProvider = (this != NULL && this->getName() != NULL) ? this->getName() : "?";
++	char sweetStatus[128];
++	snprintf(sweetStatus, sizeof(sweetStatus), "S:%s@%s", sweetClass, sweetProvider);
++	sweet_early_status(1, sweetStatus);
+ 	sweet_early_mark(150, "startCandidate before start");
+ #endif
+ 	ok = service->start(this);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	snprintf(sweetStatus, sizeof(sweetStatus), "%s:%s@%s",
++	    ok ? "OK" : "NO", sweetClass, sweetProvider);
++	sweet_early_status(1, sweetStatus);
+ 	if (ok) {
+ 		sweet_early_mark(151, "startCandidate start ok");
+ 	} else {
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -23,8 +23,10 @@
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+-#define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
++#define EARLY_ROWS ((EARLY_HEIGHT - 64u) / EARLY_CELL_H)
+ #define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
++#define EARLY_CPU_STATUS_ROW EARLY_ROWS
++#define EARLY_START_STATUS_ROW (EARLY_ROWS + 1u)
+ 
+ #define early_pixel(line, x, c) do { volatile uint8_t *_p = (line) + (x)*3; _p[0]=(uint8_t)((c)>>16); _p[1]=(uint8_t)((c)>>8); _p[2]=(uint8_t)(c); } while (0)
+ extern unsigned char iso_font[256 * 16];
+@@ -110,10 +112,10 @@
+ }
+ 
+ static void
+-sweet_early_clear_row(void)
++sweet_early_clear_row_at(unsigned int row)
+ {
+ 	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+-		volatile uint8_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
++		volatile uint8_t *line = EARLY_FB + (row * EARLY_CELL_H + y) * EARLY_STRIDE;
+ 		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
+ 			early_pixel(line, x, 0xff000000u);
+ 		}
+@@ -121,6 +123,24 @@
+ }
+ 
+ static void
++sweet_early_draw_char_at(unsigned int row, unsigned int col, char c)
++{
++	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
++	for (unsigned int gy = 0; gy < 16; gy++) {
++		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++			volatile uint8_t *line = EARLY_FB +
++			    (row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE;
++			for (unsigned int gx = 0; gx < 8; gx++) {
++				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
++				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++					early_pixel(line, col * EARLY_CELL_W + gx * EARLY_SCALE + sx, pixel);
++				}
++			}
++		}
++	}
++}
++
++static void
+ sweet_early_putc_unlocked(char c)
+ {
+ 	if (early_disabled) {
+@@ -128,7 +148,7 @@
+ 	}
+ 	if (!early_started) {
+ 		early_started = 1;
+-		sweet_early_clear_row();
++		sweet_early_clear_row_at(early_row);
+ 	}
+ 	if (c == '\r') {
+ 		early_col = 0;
+@@ -137,25 +157,12 @@
+ 	if (c == '\n' || early_col == EARLY_COLS) {
+ 		early_col = 0;
+ 		early_row = (early_row + 1) % EARLY_ROWS;
+-		sweet_early_clear_row();
++		sweet_early_clear_row_at(early_row);
+ 		if (c == '\n') {
+ 			return;
+ 		}
+ 	}
+-	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+-	for (unsigned int gy = 0; gy < 16; gy++) {
+-		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+-			volatile uint8_t *line = EARLY_FB +
+-			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
+-			    0;
+-			for (unsigned int gx = 0; gx < 8; gx++) {
+-				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+-				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					early_pixel(line, early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, pixel);
+-				}
+-			}
+-		}
+-	}
++	sweet_early_draw_char_at(early_row, early_col, c);
+ 	early_col++;
+ }
+ 
+@@ -183,15 +190,6 @@
+ static void
+ sweet_early_mark_unlocked(unsigned int stage, const char *label)
+ {
+-	/* Only the first 15 bars fit across the 720-pixel SLA panel. */
+-	if (stage <= 14) {
+-		uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+-		for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+-			for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+-				early_pixel(EARLY_FB + y * EARLY_STRIDE, x, color);
+-			}
+-		}
+-	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_string("SWEET EARLY ");
+ 	if (stage >= 100) {
+@@ -218,6 +216,30 @@
+ 	}
+ 	sweet_early_unlock(state);
+ }
++
++void
++sweet_early_status(unsigned int slot, const char *text)
++{
++	unsigned int row = (slot == 0) ? EARLY_CPU_STATUS_ROW : EARLY_START_STATUS_ROW;
++
++	if (early_disabled || early_panicking) {
++		return;
++	}
++	uint64_t state = sweet_early_lock();
++	if (!early_disabled && !early_panicking) {
++		unsigned int col = 0;
++		sweet_early_clear_row_at(row);
++		while (text != NULL && *text != '\0' && col < EARLY_COLS) {
++			char c = *text++;
++			if ((unsigned char)c < 0x20u || (unsigned char)c >= 0x7fu) {
++				c = '?';
++			}
++			sweet_early_draw_char_at(row, col++, c);
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	sweet_early_unlock(state);
++}
+ 
+ static void
+ sweet_early_panic_putc(char c)
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -8,6 +8,7 @@
+ 
+ #if defined(SWEET)
+ void sweet_early_mark(unsigned int stage, const char *label);
++void sweet_early_status(unsigned int slot, const char *text);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sla_fault_arm(void);
+@@ -24,6 +25,11 @@
+ 	(void)stage;
+ 	(void)label;
+ }
++static inline void sweet_early_status(unsigned int slot, const char *text)
++{
++	(void)slot;
++	(void)text;
++}
+ static inline void sweet_early_disable(void) {}
+ #endif
+ 
