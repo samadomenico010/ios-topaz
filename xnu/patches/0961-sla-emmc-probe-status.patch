@@ -1,0 +1,18 @@
+--- a/bsd/dev/sla_mmc.c
++++ b/bsd/dev/sla_mmc.c
+@@ -740,6 +740,15 @@
+ 		return error;
+ 	}
+ 	sweet_early_status(1, "MMC:GPT OK");
++	{
++		char status[48];
++		snprintf(status, sizeof(status), "MMC:%s %lluM", fs,
++		    (unsigned long long)(vm.nsect * SECTOR >> 20));
++		sweet_early_status(0, status);
++		snprintf(status, sizeof(status), "MMC:lba=0x%llx",
++		    (unsigned long long)vm.first);
++		sweet_early_status(1, status);
++	}
+ 
+ 	vm.bmajor = bdevsw_add(-1, &sla_mmc_bdevsw);
+ 	if (vm.bmajor < 0) {
