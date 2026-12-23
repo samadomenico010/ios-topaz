@@ -1,0 +1,17 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -608,7 +608,12 @@
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
+ #if defined(SWEET)
+-	if (sla_fault_is_armed()) {
++	/*
++	 * SLA 0965: copyin/copyout faults (PC in the copyio recovery table) are
++	 * expected: handle_kernel_abort() resolves them via vm_fault() or the
++	 * recovery handler. Do not turn them into a fatal fault screen.
++	 */
++	if (sla_fault_is_armed() && find_copyio_recovery_entry(&context->ss) == 0) {
+ 		uint32_t cpsr = get_saved_state_cpsr(&context->ss);
+ 		if (!PSR64_IS_USER(cpsr)) {
+ 			sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
