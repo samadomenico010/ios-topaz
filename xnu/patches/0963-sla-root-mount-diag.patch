@@ -1,0 +1,402 @@
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1218,6 +1218,9 @@
+ 	int     error;
+ 	mount_t mp;
+ 	vnode_t bdevvp_rootvp;
++#if defined(SLA_GIC_V2)
++	char    sla_st[48];
++#endif
+ 
+ 	/*
+ 	 * Reset any prior "unmounting everything" state.  This handles the
+@@ -1227,6 +1230,9 @@
+ 	vfs_unmountall_started = vfs_unmountall_finished = 0;
+ 	OSMemoryBarrier();
+ 
++#if defined(SLA_GIC_V2)
++	extern void sweet_early_status(unsigned int slot, const char *text);
++#endif
+ 	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_START);
+ 	if (mountroot != NULL) {
+ 		/*
+@@ -1237,8 +1243,16 @@
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 0);
+ 		return error;
+ 	}
++#if defined(SLA_GIC_V2)
++	snprintf(sla_st, sizeof(sla_st), "VFS:rootdev %d:%d", major(rootdev), minor(rootdev));
++	sweet_early_status(0, sla_st);
++#endif
+ 	if ((error = bdevvp(rootdev, &rootvp))) {
+ 		printf("vfs_mountroot: can't setup bdevvp\n");
++#if defined(SLA_GIC_V2)
++		snprintf(sla_st, sizeof(sla_st), "VFS:bdevvp FAIL %d", error);
++		sweet_early_status(0, sla_st);
++#endif
+ 
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 1);
+ 		return error;
+@@ -1254,6 +1268,10 @@
+ 		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
+ 			continue;
+ 		}
++#if defined(SLA_GIC_V2)
++		snprintf(sla_st, sizeof(sla_st), "VFS:try %s", vfsp->vfc_name);
++		sweet_early_status(0, sla_st);
++#endif
+ 
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
+@@ -1277,6 +1295,10 @@
+ 		}
+ 
+ 		if (!error) {
++#if defined(SLA_GIC_V2)
++			snprintf(sla_st, sizeof(sla_st), "VFS:OK %s", vfsp->vfc_name);
++			sweet_early_status(0, sla_st);
++#endif
+ 			if (bdevvp_rootvp != rootvp) {
+ 				/*
+ 				 * rootvp changed...
+@@ -1399,6 +1421,10 @@
+ 			return 0;
+ 		}
+ 		vfs_rootmountfailed(mp);
++#if defined(SLA_GIC_V2)
++		snprintf(sla_st, sizeof(sla_st), "VFS:%s err %d", vfsp->vfc_name, error);
++		sweet_early_status(0, sla_st);
++#endif
+ #if CONFIG_MACF
+ fail:
+ #endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -895,13 +895,7 @@
+ #endif
+ 			break;
+ 		}
+-#if defined(SLA_GIC_V2)
+-		{
+-			char st[48];
+-			snprintf(st, sizeof(st), "ROOT:MOUNT FAIL %d", err);
+-			sweet_early_status(1, st);
+-		}
+-#endif
++		/* SLA 0963: keep the per-stage VFS/HFS status rows visible on failure. */
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+ 		if (netboot) {
+diff --git a/bsd/sweet_hfs/core/hfs_vfsops.c b/bsd/sweet_hfs/core/hfs_vfsops.c
+--- a/bsd/sweet_hfs/core/hfs_vfsops.c
++++ b/bsd/sweet_hfs/core/hfs_vfsops.c
+@@ -1086,6 +1086,27 @@
+ 
+ }
+ 
++#if defined(SLA_GIC_V2)
++extern void sweet_early_status(unsigned int slot, const char *text);
++static void
++sla_hfs_status(const char *tag, int err)
++{
++	char b[48];
++
++	if (err >= 0) {
++		snprintf(b, sizeof(b), "%s %d", tag, err);
++	} else {
++		snprintf(b, sizeof(b), "%s", tag);
++	}
++	sweet_early_status(1, b);
++}
++#define SLA_HFS_STATUS(tag) sla_hfs_status(tag, -1)
++#define SLA_HFS_STATUS_ERR(tag, err) sla_hfs_status(tag, (err))
++#else
++#define SLA_HFS_STATUS(tag) do { } while (0)
++#define SLA_HFS_STATUS_ERR(tag, err) do { } while (0)
++#endif
++
+ /*
+  * Common code for mount and mountroot
+  */
+@@ -1132,13 +1153,16 @@
+ 		vfs_setlocklocal(mp);
+ 
+ 	/* Get the logical block size (treated as physical block size everywhere) */
++	SLA_HFS_STATUS("HFS:mfs enter");
+ 	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&log_blksize, 0, context)) {
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mountfs: DKIOCGETBLOCKSIZE failed\n");
+ 		}
++		SLA_HFS_STATUS("HFS:blksize FAIL");
+ 		retval = ENXIO;
+ 		goto error_exit;
+ 	}
++	SLA_HFS_STATUS("HFS:blksize OK");
+ 	if (log_blksize == 0 || log_blksize > 1024*1024*1024) {
+ 		printf("hfs: logical block size 0x%x looks bad.  Not mounting.\n", log_blksize);
+ 		retval = ENXIO;
+@@ -1256,14 +1280,17 @@
+ 
+ 	mdb_offset = (daddr64_t)HFS_PRI_SECTOR(log_blksize);
+ 
++	SLA_HFS_STATUS("HFS:mdb read");
+ 	if ((retval = (int)buf_meta_bread(devvp, 
+ 				HFS_PHYSBLK_ROUNDDOWN(mdb_offset, (phys_blksize/log_blksize)), 
+ 				phys_blksize, cred, &bp))) {
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mountfs: buf_meta_bread failed with %d\n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:mdb FAIL", retval);
+ 		goto error_exit;
+ 	}
++	SLA_HFS_STATUS("HFS:mdb OK");
+ 	mdbp = hfs_malloc_data(kMDBSize);
+ 	bcopy((char *)buf_dataptr(bp) + HFS_PRI_OFFSET(phys_blksize), mdbp, kMDBSize);
+ 	buf_brelse(bp);
+@@ -1504,8 +1531,11 @@
+ 		}
+ 
+ 		retval = hfs_ValidateHFSPlusVolumeHeader(hfsmp, vhp);
+-		if (retval)
++		if (retval) {
++			SLA_HFS_STATUS_ERR("HFS:validate FAIL", retval);
+ 			goto error_exit;
++		}
++		SLA_HFS_STATUS("HFS:validate OK");
+ 
+ 		/*
+ 		 * If allocation block size is less than the physical block size,
+@@ -1663,7 +1693,11 @@
+ 			goto error_exit;
+ 		}
+ 
++		SLA_HFS_STATUS("HFS:vm call");
+ 		retval = hfs_MountHFSPlusVolume(hfsmp, vhp, embeddedOffset, disksize, p, args, cred);
++		if (retval == 0) {
++			SLA_HFS_STATUS("HFS:vm OK");
++		}
+ 		/*
+ 		 * If the backend didn't like our physical blocksize
+ 		 * then retry with physical blocksize of 512.
+diff --git a/bsd/sweet_hfs/core/hfs_vfsutils.c b/bsd/sweet_hfs/core/hfs_vfsutils.c
+--- a/bsd/sweet_hfs/core/hfs_vfsutils.c
++++ b/bsd/sweet_hfs/core/hfs_vfsutils.c
+@@ -103,6 +103,27 @@
+ unsigned char hfs_startupname[] = "Startup File";
+ 
+ 
++#if defined(SLA_GIC_V2)
++extern void sweet_early_status(unsigned int slot, const char *text);
++static void
++sla_hfs_status(const char *tag, int err)
++{
++	char b[48];
++
++	if (err >= 0) {
++		snprintf(b, sizeof(b), "%s %d", tag, err);
++	} else {
++		snprintf(b, sizeof(b), "%s", tag);
++	}
++	sweet_early_status(1, b);
++}
++#define SLA_HFS_STATUS(tag) sla_hfs_status(tag, -1)
++#define SLA_HFS_STATUS_ERR(tag, err) sla_hfs_status(tag, (err))
++#else
++#define SLA_HFS_STATUS(tag) do { } while (0)
++#define SLA_HFS_STATUS_ERR(tag, err) do { } while (0)
++#endif
++
+ //*******************************************************************************
+ //
+ // Sanity check Volume Header Block:
+@@ -188,6 +209,7 @@
+ 	signature = SWAP_BE16(vhp->signature);
+ 	hfs_version = SWAP_BE16(vhp->version);
+ 
++	SLA_HFS_STATUS("HFS:vol enter");
+ 	retval = hfs_ValidateHFSPlusVolumeHeader(hfsmp, vhp);
+ 	if (retval)
+ 		return retval;
+@@ -404,6 +426,7 @@
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: hfs_getnewvnode returned (%d) getting extentoverflow BT\n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:extents vn FAIL", retval);
+ 		goto ErrorExit;
+ 	}
+ 
+@@ -419,8 +442,10 @@
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: BTOpenPath returned (%d) getting extentoverflow BT\n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:extents BT FAIL", retval);
+ 		goto ErrorExit;
+ 	}
++	SLA_HFS_STATUS("HFS:extents OK");
+ 	/*
+ 	 * Set up Catalog B-tree vnode
+ 	 */ 
+@@ -445,6 +470,7 @@
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: hfs_getnewvnode returned (%d) getting catalog BT\n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:catalog vn FAIL", retval);
+ 		goto ErrorExit;
+ 	}
+ 	hfsmp->hfs_catalog_cp = VTOC(hfsmp->hfs_catalog_vp);
+@@ -457,8 +483,10 @@
+ 			printf("hfs_mounthfsplus: BTOpenPath returned (%d) getting catalog BT\n", retval);
+ 		}
+ 		hfs_unlock(hfsmp->hfs_catalog_cp);
++		SLA_HFS_STATUS_ERR("HFS:catalog BT FAIL", retval);
+ 		goto ErrorExit;
+ 	}
++	SLA_HFS_STATUS("HFS:catalog OK");
+ 	if ((hfsmp->hfs_flags & HFS_X) &&
+ 	    BTGetInformation(VTOF(hfsmp->hfs_catalog_vp), 0, &btinfo) == 0) {
+ 		if (btinfo.keyCompareType == kHFSBinaryCompare) {
+@@ -495,10 +523,12 @@
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: hfs_getnewvnode returned (%d) getting bitmap\n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:alloc vn FAIL", retval);
+ 		goto ErrorExit;
+ 	}
+ 	hfsmp->hfs_allocation_cp = VTOC(hfsmp->hfs_allocation_vp);
+ 	hfs_unlock(hfsmp->hfs_allocation_cp);
++	SLA_HFS_STATUS("HFS:alloc OK");
+ 
+ 	/*
+ 	 * Set up Attribute B-tree vnode
+@@ -535,8 +565,10 @@
+ 			if (HFS_MOUNT_DEBUG) {
+ 				printf("hfs_mounthfsplus: BTOpenPath returned (%d) getting EA BT\n", retval);
+ 			}
++			SLA_HFS_STATUS_ERR("HFS:attr BT FAIL", retval);
+ 			goto ErrorExit;
+ 		}
++		SLA_HFS_STATUS("HFS:attr OK");
+ 
+ 		/* Initialize vnode for virtual attribute data file that spans the 
+ 		 * entire file system space for performing I/O to attribute btree
+@@ -594,8 +626,10 @@
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: cat_idlookup returned (%d) getting rootfolder \n", retval);
+ 		}
++		SLA_HFS_STATUS_ERR("HFS:rootid FAIL", retval);
+ 		goto ErrorExit;
+ 	}
++	SLA_HFS_STATUS("HFS:rootid OK");
+ 	vcb->hfs_itime = cnattr.ca_itime;
+ 	vcb->volumeNameEncodingHint = cndesc.cd_encoding;
+ 	bcopy(cndesc.cd_nameptr, vcb->vcbVN, min(255, cndesc.cd_namelen));
+@@ -736,6 +770,7 @@
+ 		&& (SWAP_BE32(vhp->lastMountedVersion) != kHFSJMountVersion)
+ 		&& (hfsmp->jnl == NULL)) {
+ 
++		SLA_HFS_STATUS("HFS:lj call");
+ 		retval = hfs_late_journal_init(hfsmp, vhp, args);
+ 		if (retval != 0) {
+ 			if (retval == EROFS) {
+@@ -793,6 +828,7 @@
+ 		} else if (hfsmp->jnl) {
+ 			vfs_setflags(hfsmp->hfs_mp, (u_int64_t)((unsigned int)MNT_JOURNALED));
+ 		}
++		SLA_HFS_STATUS("HFS:lj rc OK");
+ 	} else if (hfsmp->jnl || ((vcb->vcbAtrb & kHFSVolumeJournaledMask) && (hfsmp->hfs_flags & HFS_READ_ONLY))) {
+ 		struct cat_attr jinfo_attr, jnl_attr;
+ 		
+@@ -2698,6 +2734,7 @@
+ 	
+ 	devvp = hfsmp->hfs_devvp;
+ 	vcb = HFSTOVCB(hfsmp);
++	SLA_HFS_STATUS("HFS:lj enter");
+ 	
+ 	if (args != NULL && (args->flags & HFSFSMNT_EXTENDED_ARGS)) {
+ 		if (args->journal_disable) {
+@@ -2713,6 +2750,7 @@
+ 		printf("hfs: can't find the .journal_info_block! disabling journaling (start: %d).\n",
+ 			   fid ? jib_fork.cf_extents[0].startBlock : 0);
+ 		vcb->vcbAtrb &= ~kHFSVolumeJournaledMask;
++		SLA_HFS_STATUS("HFS:lj no jib");
+ 		return 0;
+ 	}
+ 	hfsmp->hfs_jnlinfoblkid = fid;
+@@ -2740,6 +2778,7 @@
+ 		}
+ 		printf("hfs: can't read journal info block. disabling journaling.\n");
+ 		vcb->vcbAtrb &= ~kHFSVolumeJournaledMask;
++		SLA_HFS_STATUS("HFS:lj jib read ERR");
+ 		return 0;
+ 	}
+ 
+@@ -2754,6 +2793,7 @@
+ 			   fid ? jfork.cf_extents[0].startBlock : 0);
+ 		buf_brelse(jinfo_bp);
+ 		vcb->vcbAtrb &= ~kHFSVolumeJournaledMask;
++		SLA_HFS_STATUS("HFS:lj no file");
+ 		return 0;
+ 	}
+ 	hfsmp->hfs_jnlfileid = fid;
+@@ -2802,6 +2842,7 @@
+ 	    if (hfsmp->jvp == NULL) {
+ 		    buf_brelse(jinfo_bp);
+ 		    vnode_putname_printable(dev_name);
++		    SLA_HFS_STATUS("HFS:lj ext FAIL");
+ 		    return EROFS;
+ 	    } else {
+ 		    if (hfs_get_platform_serial_number(&jibp->machine_serial_num[0], sizeof(jibp->machine_serial_num)) != KERN_SUCCESS) {
+@@ -2848,6 +2889,7 @@
+ 	if ((jib_flags & kJIJournalNeedInitMask) || recreate_journal) {
+ 		printf("hfs: Initializing the journal (joffset 0x%llx sz 0x%llx)...\n",
+ 			   jib_offset, jib_size);
++		SLA_HFS_STATUS("HFS:lj create");
+ 		hfsmp->jnl = journal_create(hfsmp->jvp,
+ 									jib_offset,
+ 									jib_size,
+@@ -2857,8 +2899,12 @@
+ 									arg_tbufsz,
+ 									hfs_sync_metadata, hfsmp->hfs_mp,
+ 									hfsmp->hfs_mp);
+-		if (hfsmp->jnl)
++		if (hfsmp->jnl) {
+ 			journal_trim_set_callback(hfsmp->jnl, hfs_trim_callback, hfsmp);
++			SLA_HFS_STATUS("HFS:lj create OK");
++		} else {
++			SLA_HFS_STATUS("HFS:lj create FAIL");
++		}
+ 
+ 		// no need to start a transaction here... if this were to fail
+ 		// we'd just re-init it on the next mount.
+@@ -2880,6 +2926,7 @@
+ 		//	   jib_offset,
+ 		//	   jib_size, SWAP_BE32(vhp->blockSize));
+ 				
++		SLA_HFS_STATUS("HFS:lj open");
+ 		hfsmp->jnl = journal_open(hfsmp->jvp,
+ 								  jib_offset,
+ 								  jib_size,
+@@ -2889,8 +2936,12 @@
+ 								  arg_tbufsz,
+ 								  hfs_sync_metadata, hfsmp->hfs_mp,
+ 								  hfsmp->hfs_mp);
+-		if (hfsmp->jnl)
++		if (hfsmp->jnl) {
+ 			journal_trim_set_callback(hfsmp->jnl, hfs_trim_callback, hfsmp);
++			SLA_HFS_STATUS("HFS:lj open OK");
++		} else {
++			SLA_HFS_STATUS("HFS:lj open FAIL");
++		}
+ 	}
+ 			
+ 
+@@ -2913,6 +2964,7 @@
+ 		return EINVAL;
+ 	}
+ 
++	SLA_HFS_STATUS("HFS:lj OK");
+ 	return 0;
+ }
+ 
