@@ -1,0 +1,46 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3459,7 +3459,16 @@
+ 	boolean_t proc_transit_set = TRUE;
+ 	boolean_t proc_signal_set = TRUE;
+ 	boolean_t exec_done = FALSE;
++	boolean_t spawn_old_args = FALSE;
+ 	os_reason_t exec_failure_reason = NULL;
++
++	{
++		int old_spawn_args = 0;
++		if (PE_parse_boot_argn("old_spawn_args", &old_spawn_args,
++		    sizeof(old_spawn_args)) && old_spawn_args != 0) {
++			spawn_old_args = TRUE;
++		}
++	}
+ 
+ 	struct exec_port_actions port_actions = { };
+ 	vm_size_t px_sa_offset = offsetof(struct _posix_spawnattr, psa_ports);
+@@ -3513,11 +3522,21 @@
+ 
+ 	if (uap->adesc != USER_ADDR_NULL) {
+ 		if (is_64) {
+-			error = copyin(uap->adesc, &px_args, sizeof(px_args));
++			/* SLA 0973: iOS 12 libsystem_kernel passes the 96-byte
++			 * (12-field) _posix_spawn_args_desc; xnu-8796 copies 128
++			 * bytes and reads the 4 new fields past the old stack
++			 * descriptor. Zero those fields for old callers. */
++			error = copyin(uap->adesc, &px_args,
++			    spawn_old_args ?
++			    offsetof(struct user__posix_spawn_args_desc, posix_cred_info_size) :
++			    sizeof(px_args));
+ 		} else {
+-			struct user32__posix_spawn_args_desc px_args32;
+-
+-			error = copyin(uap->adesc, &px_args32, sizeof(px_args32));
++			struct user32__posix_spawn_args_desc px_args32 = {};
++
++			error = copyin(uap->adesc, &px_args32,
++			    spawn_old_args ?
++			    offsetof(struct user32__posix_spawn_args_desc, posix_cred_info_size) :
++			    sizeof(px_args32));
+ 
+ 			/*
+ 			 * Convert arguments descriptor from external 32 bit
