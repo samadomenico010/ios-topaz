@@ -1,0 +1,170 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -898,6 +898,30 @@
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++/* SLA: let the eMMC driver flush the same 4 MiB console ring to userdata's tail. */
++uint32_t sweet_log_ring_size(void);
++void sweet_log_ring_read(uint32_t off, void *out, uint32_t size);
++
++uint32_t
++sweet_log_ring_size(void)
++{
++	return SWEET_LOG_SIZE;
++}
++
++void
++sweet_log_ring_read(uint32_t off, void *out, uint32_t size)
++{
++	uint8_t *d = out;
++	off %= SWEET_LOG_SIZE;
++	while (size > 0) {
++		uint32_t n = MIN(size, SWEET_LOG_SIZE - off);
++		memcpy(d, sweet_log_ring + off, n);
++		d += n;
++		size -= n;
++		off = 0;
++	}
++}
++
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;
+diff --git a/bsd/dev/sla_mmc.c b/bsd/dev/sla_mmc.c
+--- a/bsd/dev/sla_mmc.c
++++ b/bsd/dev/sla_mmc.c
+@@ -32,12 +32,18 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+ 
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void sweet_early_status(unsigned int slot, const char *text);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int hz;
++extern uint64_t sweet_log_position(void);
++extern void sweet_log_ring_read(uint32_t off, void *out, uint32_t size);
+ 
+ #define SDCC1_PHYS      0x07824000ul    /* MCI core; the SDHCI registers start at +0x900 */
+ #define GCC_SDCC1_PHYS  0x01842000ul    /* SDCC1 BCR, then the apps RCG at +4 */
+@@ -115,8 +121,21 @@
+ #define RCG_50M         0x011fu, 0u, 0u         /* GPLL0 800 MHz / 16 */
+ 
+ #define SECTOR          512u
+-#define MAX_SECTORS     64u             /* per CMD18, = the bounce buffer */
++#define MAX_SECTORS     64u             /* per CMD18/CMD25, = the bounce buffer */
+ #define MAX_IO          (1u << 20)      /* what the BSD layer may ask for at once */
++
++/*
++ * Persistent console log at the tail of userdata, identical on disk to the topaz
++ * SWEETLOG layout (tools/sweet-log-pull.sh / sweet-log.py): 4 KiB header then a
++ * 4 MiB ring, i.e. the last 1025 4 KiB blocks of the partition. The header is
++ * "SWEETLOG" | u32 version 1 | u32 ring size | u64 total bytes | u64 flush seq;
++ * byte n of the console stream is at ring offset n % ring size.
++ */
++#define SLA_LOG_RING_SIZE       (4u << 20)
++#define SLA_LOG_RING_SECTORS    (SLA_LOG_RING_SIZE / SECTOR)
++#define SLA_LOG_HEADER_SECTORS  (4096u / SECTOR)
++#define SLA_LOG_AREA_SECTORS    (SLA_LOG_HEADER_SECTORS + SLA_LOG_RING_SECTORS)
++#define SLA_LOG_SECS            10u
+ 
+ static struct {
+ 	vm_offset_t base;               /* SDCC1, core at +0, SDHCI at +HC */
+@@ -136,6 +155,69 @@
+ 
+ static LCK_GRP_DECLARE(sla_mmc_grp, "sla_mmc");
+ static LCK_MTX_DECLARE(sla_mmc_lock, &sla_mmc_grp);
++
++static int sla_log_chan;
++static uint32_t sla_log_secs = SLA_LOG_SECS;
++
++struct sla_log_header {
++	char magic[8];
++	uint32_t version, size;
++	uint64_t total, seq;
++};
++
++static int mmc_write_sectors(uint64_t rel, uint32_t n);
++
++/* Flush new bytes of the shared SWEETLOG ring to the tail of userdata. */
++static void
++sla_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t base = vm.nsect - SLA_LOG_AREA_SECTORS;        /* partition-relative */
++	uint64_t flushed = 0, seq = 0;
++
++	printf("SLA MMC: console log to the last %u KiB of userdata (sector 0x%llx)\n",
++	    SLA_LOG_AREA_SECTORS * SECTOR >> 10, vm.first + base);
++	for (;;) {
++		uint64_t total = sweet_log_position();
++		if (total != flushed) {
++			uint64_t pos = total - flushed >= SLA_LOG_RING_SIZE ?
++			    total - SLA_LOG_RING_SIZE : flushed;
++			int error = 0;
++
++			lck_mtx_lock(&sla_mmc_lock);
++			while (pos < total && !error) {
++				uint32_t off = (uint32_t)(pos % SLA_LOG_RING_SIZE);
++				uint32_t sec = off / SECTOR;
++				uint64_t need = ((uint64_t)(off % SECTOR) + (total - pos) +
++				    SECTOR - 1) / SECTOR;
++				uint32_t n = (uint32_t)MIN(MIN(need,
++				    (uint64_t)(SLA_LOG_RING_SECTORS - sec)),
++				    (uint64_t)MAX_SECTORS);
++				sweet_log_ring_read(sec * SECTOR, sla_mmc_bounce, n * SECTOR);
++				error = mmc_write_sectors(base + SLA_LOG_HEADER_SECTORS + sec, n);
++				pos += (uint64_t)(sec + n) * SECTOR - off;
++			}
++			if (!error) {
++				struct sla_log_header h;
++				bzero(&h, sizeof(h));
++				memcpy(h.magic, "SWEETLOG", 8);
++				h.version = 1;
++				h.size = SLA_LOG_RING_SIZE;
++				h.total = total;
++				h.seq = ++seq;
++				bzero(sla_mmc_bounce, SLA_LOG_HEADER_SECTORS * SECTOR);
++				memcpy(sla_mmc_bounce, &h, sizeof(h));
++				error = mmc_write_sectors(base, SLA_LOG_HEADER_SECTORS);
++			}
++			lck_mtx_unlock(&sla_mmc_lock);
++			if (error) {
++				printf("SLA MMC: log flush failed (%d), stopping\n", error);
++				return;
++			}
++			flushed = total;
++		}
++		(void)tsleep(&sla_log_chan, PZERO, "slalog", hz * (int)sla_log_secs);
++	}
++}
+ 
+ static inline uint32_t
+ hc_rd(uint32_t off)
+@@ -888,6 +970,20 @@
+ 	vm.ready = true;
+ 	printf("SLA MMC: \"%s\" at sector 0x%llx, %llu MiB, %s, %s (8-bit HS 50 MHz, PIO)\n",
+ 	    want, vm.first, vm.nsect * SECTOR >> 20, fs, vm.rw ? "read-write" : "read-only");
++	if (vm.rw) {
++		uint32_t log_on = 1;
++		(void)PE_parse_boot_argn("mmclog", &log_on, sizeof(log_on));
++		if (log_on && vm.nsect > 2 * SLA_LOG_AREA_SECTORS) {
++			thread_t thread;
++			PE_parse_boot_argn("mmclogsecs", &sla_log_secs, sizeof(sla_log_secs));
++			if (sla_log_secs == 0 || sla_log_secs > 60) {
++				sla_log_secs = SLA_LOG_SECS;
++			}
++			if (kernel_thread_start(sla_log_thread, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			}
++		}
++	}
+ 	return 0;
+ }
+ 
