@@ -1,0 +1,188 @@
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -21,6 +21,7 @@
+ void sla_fiq_report(uint32_t cpsr, uint64_t elr);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
++unsigned int sweet_early_is_enabled(void);
+ #else
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+@@ -33,6 +34,7 @@
+ 	(void)text;
+ }
+ static inline void sweet_early_disable(void) {}
++static inline unsigned int sweet_early_is_enabled(void) { return 0; }
+ #endif
+ 
+ #endif
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -43,6 +43,9 @@
+ unsigned int
+ sla_fault_is_armed(void) { return sla_fault_armed; }
+ 
++unsigned int
++sweet_early_is_enabled(void) { return !early_disabled; }
++
+ static inline uint64_t
+ sweet_early_irq_save(void)
+ {
+@@ -250,9 +253,6 @@
+ void
+ sweet_early_panic(const char *fmt, va_list *args)
+ {
+-	if (early_disabled) {
+-		return;
+-	}
+ 	/*
+ 	 * Never wait indefinitely here: another CPU may hold the console lock
+ 	 * while faulted. Fall back to unlocked output after a bounded spin.
+@@ -264,9 +264,12 @@
+ 	}
+ 	early_panicking = 1;
+ 	/*
++	 * SLA 0977: a panic always takes the panel back and draws on the early FB
++	 * console, even after the normal 24bpp fbcon console replaced it.
+ 	 * SLA 0974: start panic at row 0 so the full initproc exit reason is
+ 	 * visible; the follow-up debugger-trap fault no longer overwrites it.
+ 	 */
++	early_disabled = 0;
+ 	early_row = 0;
+ 	early_col = 0;
+ 	early_started = 0;
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -542,14 +542,17 @@
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
+ 	sweet_early_mark(20, "kprintf startup complete");
+-	{
+-		uint32_t slafault = 0;
+-		if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault) {
+-			sla_fault_arm();
+-		}
+-	}
+-	/* Keep the early FB console alive in slafault=1 diagnostic boots (no fbcon). */
+-	if (serial_exists && !sla_fault_is_armed()) {
++	uint32_t slafault = 0;
++	if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault) {
++		sla_fault_arm();
++	}
++	/*
++	 * SLA 0977: slafault=1 keeps the early FB console only (no fbcon);
++	 * slafault=2 arms the fault screen but lets the normal 24bpp fbcon /
++	 * AppleCLCD console take over, so the GUI path can run with fault
++	 * diagnostics still enabled.
++	 */
++	if (serial_exists && slafault != 1) {
+ 		sweet_early_disable();
+ 	}
+ 
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -675,8 +675,9 @@
+ console_write_char(char c)
+ {
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-	/* Keep the SLA bootstrap log on the 24bpp early console while diagnosing. */
+-	if (sla_fault_is_armed()) {
++	/* slafault=1 keeps the SLA bootstrap log on the early console; normal
++	 * boots (slafault=0/2) use the fbcon/AppleCLCD console path. */
++	if (sweet_early_is_enabled()) {
+ 		sweet_early_putc(c);
+ 		return;
+ 	}
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -863,9 +863,9 @@
+ 	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 3) {
+ 		return;
+ 	}
+-	/* Diagnostic boots (slafault=1) keep the early FB console; avoid two writers. */
++	/* slafault=1 keeps the early FB console; slafault=2 uses this fbcon. */
+ 	uint32_t slafault = 0;
+-	if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault != 0) {
++	if (PE_parse_boot_argn("slafault", &slafault, sizeof(slafault)) && slafault == 1) {
+ 		return;
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -353,7 +353,12 @@
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++#if defined(SLA_GIC_V2)
++	/* SLA panel is 720x1280: present it 1:1 by default (1125x2436 would crop). */
++	int native = 1;
++#else
+ 	int native = 0;
++#endif
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+@@ -515,11 +520,6 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+-#if defined(SLA_GIC_V2)
+-	if (fPanelBpp == 3) {
+-		sla_fbcon_handoff();
+-	}
+-#endif
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u%s\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH,
+ 	    fPanelBpp == 3 ? ", panel 24 bpp" : "");
+@@ -613,6 +613,11 @@
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
++#if defined(SLA_GIC_V2)
++			if (fb->fPanelBpp == 3) {
++				fb->flushPanel((const uint8_t *)fb->fPixels);
++			}
++#endif
+ 		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+@@ -1306,6 +1311,7 @@
+ 			*db++ = (uint8_t)(*s >> 16);
+ 		}
+ 	}
++	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ #endif
+ 
+@@ -1407,6 +1413,25 @@
+ 		console_only = 0;
+ 		PE_parse_boot_argn("sweetfb_console", &console_only, sizeof(console_only));
+ 	}
++#if defined(SLA_GIC_V2)
++	if (console_only > 0) {
++		(void)mask;
++		return;                         /* keep the 24bpp fbcon console on the panel */
++	}
++	if (fPanelBpp == 3) {
++		/*
++		 * SLA 0977: hand the panel over on the first real UI frame, not at
++		 * start(), so boot/launchd console output stays visible until there is
++		 * a frame to show. Then quiet fbcon and mute console draws over the UI.
++		 */
++		static bool sla_ui_handoff;
++		if (!sla_ui_handoff) {
++			sla_ui_handoff = true;
++			sla_fbcon_handoff();
++			sweet_console_muted = 1;
++		}
++	}
++#endif
+ 	if (console_only > 0 && fConsShown) {
+ 		(void)mask;
+ 		return;
