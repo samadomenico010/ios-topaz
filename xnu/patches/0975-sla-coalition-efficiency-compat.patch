@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/sys_coalition.c b/bsd/kern/sys_coalition.c
+--- a/bsd/kern/sys_coalition.c
++++ b/bsd/kern/sys_coalition.c
+@@ -278,8 +278,12 @@
+ 		return EINVAL;
+ 	}
+ 	if (flags & COALITION_FLAGS_EFFICIENT) {
+-		// No longer supported; this flag must be set during create.
+-		return ENOTSUP;
++		/*
++		 * SLA 0975: iOS 12 launchd sets COALITION_FLAGS_EFFICIENT after
++		 * coalition create via coalition_info_set_efficiency(). xnu-4570
++		 * accepted it; xnu-8796 returns ENOTSUP. Keep old userspace working.
++		 */
++		return 0;
+ 	}
+ 	return error;
+ }
