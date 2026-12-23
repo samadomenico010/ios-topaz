@@ -1,0 +1,60 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -774,7 +774,9 @@
+ //
+ 	{
+ 		extern int sla_mmc_rootdev(dev_t *dev);
++		extern void sweet_early_status(unsigned int slot, const char *text);
+ 		uint32_t mmcprobe = 0;
++		sweet_early_status(1, "BSD:IOFindBSDRoot enter");
+ 		if (PE_parse_boot_argn("mmcprobe", &mmcprobe, sizeof(mmcprobe)) && mmcprobe != 0) {
+ 			(void)sla_mmc_rootdev(root);
+ 		}
+@@ -782,13 +784,16 @@
+ 			OSSafeReleaseNULL(matching);
+ 			int mmc_error = sla_mmc_rootdev(root);
+ 			if (mmc_error) {
++				sweet_early_status(1, "BSD:MMC ROOT FAIL");
+ 				panic("IOFindBSDRoot: SLA eMMC root %s unavailable: %d", rdBootVar, mmc_error);
+ 			}
++			sweet_early_status(1, "BSD:MMC ROOT OK");
+ 			strlcpy(rootName, rdBootVar, rootNameSize);
+ 			IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+ 			*oflags = 0;
+ 			goto iofrootx;
+ 		}
++		sweet_early_status(1, "BSD:IOFindBSDRoot exit");
+ 	}
+ #endif
+ 
+--- a/bsd/dev/sla_mmc.c
++++ b/bsd/dev/sla_mmc.c
+@@ -33,6 +33,7 @@
+ 
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_early_status(unsigned int slot, const char *text);
+ 
+ #define SDCC1_PHYS      0x07824000ul    /* MCI core; the SDHCI registers start at +0x900 */
+ #define GCC_SDCC1_PHYS  0x01842000ul    /* SDCC1 BCR, then the apps RCG at +4 */
+@@ -725,16 +726,20 @@
+ 
+ 	lck_mtx_lock(&sla_mmc_lock);
+ 	uint32_t lk_cmd = (hc_rd(XFER) >> 24) & 0x3f;
++	sweet_early_status(1, "MMC:card init");
+ 	error = mmc_card_init();
+ 	if (!error) {
++		sweet_early_status(1, "MMC:GPT probe");
+ 		error = mmc_find_partition(want);
+ 	}
+ 	const char *fs = error ? "" : mmc_fs_signature();
+ 	lck_mtx_unlock(&sla_mmc_lock);
+ 	if (error) {
++		sweet_early_status(1, error == EIO ? "MMC:init FAIL" : "MMC:GPT FAIL");
+ 		printf("SLA MMC: eMMC root unavailable: %d (LK's last command CMD%u)\n", error, lk_cmd);
+ 		return error;
+ 	}
++	sweet_early_status(1, "MMC:GPT OK");
+ 
+ 	vm.bmajor = bdevsw_add(-1, &sla_mmc_bdevsw);
+ 	if (vm.bmajor < 0) {
