@@ -1,0 +1,54 @@
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -22,6 +22,7 @@
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ unsigned int sweet_early_is_enabled(void);
++uint64_t sweet_early_fb_va(void);
+ #else
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+@@ -35,6 +36,7 @@
+ }
+ static inline void sweet_early_disable(void) {}
+ static inline unsigned int sweet_early_is_enabled(void) { return 0; }
++static inline uint64_t sweet_early_fb_va(void) { return 0; }
+ #endif
+ 
+ #endif
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -46,6 +46,9 @@
+ unsigned int
+ sweet_early_is_enabled(void) { return !early_disabled; }
+ 
++uint64_t
++sweet_early_fb_va(void) { return (uint64_t)(uintptr_t)early_fb; }
++
+ static inline uint64_t
+ sweet_early_irq_save(void)
+ {
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -869,7 +869,18 @@
+ 		return;
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
++#if defined(SLA_GIC_V2)
++	/*
++	 * SLA 0979: arm_vm_init already maps the 24bpp panel at SWEET_EARLY_FB_VA
++	 * (six 2 MiB L3 page-table chunks, WCOMB). Do not map it again here: the
++	 * early I/O range only has ~16 MiB of L3 tables for this 64 MiB DRAM
++	 * config, so a 20 MiB framebuffer mapping overruns them and panics in
++	 * pmap_map_bd_with_options().
++	 */
++	fbcon_base = (volatile uint8_t *)(uintptr_t)sweet_early_fb_va();
++#else
+ 	fbcon_base = (volatile uint8_t *)ml_io_map_wcomb(reg[0], reg[1]);
++#endif
+ 	sweet_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
