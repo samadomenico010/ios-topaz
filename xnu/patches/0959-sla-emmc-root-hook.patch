@@ -1,0 +1,35 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,32 @@
+ 		}
+ 	}
+ 
++#if defined(SLA_GIC_V2)
++//
++//	SLA (MSM8917): read-only eMMC GPT probe / root (bsd/dev/sla_mmc.c).
++//	mmcprobe=1 initialises the SDCC1 controller and logs the partition and
++//	filesystem signature without mounting; rd=mmcroot0 roots on it.
++//
++	{
++		extern int sla_mmc_rootdev(dev_t *dev);
++		uint32_t mmcprobe = 0;
++		if (PE_parse_boot_argn("mmcprobe", &mmcprobe, sizeof(mmcprobe)) && mmcprobe != 0) {
++			(void)sla_mmc_rootdev(root);
++		}
++		if (strcmp(rdBootVar, "mmcroot0") == 0) {
++			OSSafeReleaseNULL(matching);
++			int mmc_error = sla_mmc_rootdev(root);
++			if (mmc_error) {
++				panic("IOFindBSDRoot: SLA eMMC root %s unavailable: %d", rdBootVar, mmc_error);
++			}
++			strlcpy(rootName, rdBootVar, rootNameSize);
++			IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++			*oflags = 0;
++			goto iofrootx;
++		}
++	}
++#endif
++
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
