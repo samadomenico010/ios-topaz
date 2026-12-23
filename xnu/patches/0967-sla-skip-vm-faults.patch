@@ -1,0 +1,53 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -611,15 +611,21 @@
+ void
+ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
++	esr_exception_class_t  class   = ESR_EC(esr);
+ #if defined(SWEET)
+ 	/*
+-	 * SLA 0965: copyin/copyout faults (PC in the copyio recovery table) are
+-	 * expected: handle_kernel_abort() resolves them via vm_fault() or the
+-	 * recovery handler. Do not turn them into a fatal fault screen.
++	 * SLA 0965/0967: copyin/copyout faults (PC in the copyio recovery table)
++	 * and kernel data-abort VM faults (first touch of lazily mapped kernel /
++	 * pageable memory) are expected: handle_kernel_abort() resolves them via
++	 * vm_fault() or the recovery handler. Do not turn them into a fault screen
++	 * here; handle_kernel_abort() reports only if vm_fault() really fails.
+ 	 */
+ 	if (sla_fault_is_armed() && find_copyio_recovery_entry(&context->ss) == 0) {
+ 		uint32_t cpsr = get_saved_state_cpsr(&context->ss);
+-		if (!PSR64_IS_USER(cpsr)) {
++		fault_status_t fc = (class == ESR_EC_DABORT_EL1) ?
++		    ISS_DA_FSC(ESR_ISS(esr)) : 0;
++		if (!PSR64_IS_USER(cpsr) &&
++		    !(class == ESR_EC_DABORT_EL1 && is_vm_fault(fc))) {
+ 			sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss),
+ 			    get_saved_state_reg(&context->ss, 0), get_saved_state_reg(&context->ss, 1),
+ 			    get_saved_state_reg(&context->ss, 2), get_saved_state_reg(&context->ss, 3),
+@@ -628,7 +634,6 @@
+ 		}
+ 	}
+ #endif
+-	esr_exception_class_t  class   = ESR_EC(esr);
+ 	arm_saved_state_t    * state   = &context->ss;
+ 	thread_t               thread  = current_thread();
+ #if MACH_ASSERT
+@@ -1718,6 +1723,15 @@
+ 			return;
+ 		}
+ 
++#if defined(SWEET)
++		if (sla_fault_is_armed()) {
++			sla_fault_report(esr, fault_addr, get_saved_state_pc(state),
++			    get_saved_state_reg(state, 0), get_saved_state_reg(state, 1),
++			    get_saved_state_reg(state, 2), get_saved_state_reg(state, 3),
++			    get_saved_state_lr(state), get_saved_state_sp(state),
++			    get_saved_state_cpsr(state));
++		}
++#endif
+ 		panic_fault_address = fault_addr;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		if (recover) {
