@@ -1,0 +1,91 @@
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -661,7 +661,7 @@
+ 436	AUE_NULL	ALL	{ int nosys(void); }
+ #endif
+ 437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
+-438	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_map_and_slide_np }
++438	AUE_NULL	ALL	{ int shared_region_map_and_slide_np(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t* slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
+ 439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
+ #if CONFIG_MEMORYSTATUS
+ 440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize); }
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2878,6 +2878,75 @@
+ #define SLIDE_AMOUNT_MASK ~SIXTEENK_PAGE_MASK
+ #endif
+ 
++/*
++ * SLA 0968: iOS 12.4.1 dyld (xnu-4570 era) calls syscall 438
++ * shared_region_map_and_slide_np(fd, count, mappings, slide, slide_start,
++ * slide_size). Newer XNU replaced it with syscall 536 and 48-byte
++ * shared_file_mapping_slide_np entries. Old dyld has already added `slide` to
++ * the mapping addresses and passes one user slide_start/slide_size for the
++ * mapping carrying VM_PROT_SLIDE. Convert to the new structs and call
++ * _shared_region_map_and_slide() directly with the exact old slide (the new
++ * syscall 536 randomises the slide, which old dyld does not expect).
++ */
++int
++shared_region_map_and_slide_np(
++	struct proc                                  *p,
++	struct shared_region_map_and_slide_np_args   *uap,
++	__unused int                                 *retvalp)
++{
++	unsigned int                         count = uap->count;
++	struct shared_file_mapping_np       *old_mappings = NULL;
++	struct shared_file_np               *shared_files = NULL;
++	struct shared_file_mapping_slide_np *mappings = NULL;
++	kern_return_t                        kr = KERN_SUCCESS;
++	unsigned int                         i;
++	bool                                 slide_mapping = FALSE;
++
++	if (count == 0) {
++		return 0;
++	}
++	if (count > SFM_MAX) {
++		return KERN_FAILURE;
++	}
++	old_mappings = kalloc_data(count * sizeof(old_mappings[0]), Z_WAITOK);
++	mappings = kalloc_data(count * sizeof(mappings[0]), Z_WAITOK);
++	shared_files = kalloc_data(sizeof(shared_files[0]), Z_WAITOK);
++	if (old_mappings == NULL || mappings == NULL || shared_files == NULL) {
++		kr = KERN_RESOURCE_SHORTAGE;
++		goto done;
++	}
++	kr = shared_region_copyin(p, (user_addr_t)uap->mappings, count,
++	    sizeof(old_mappings[0]), old_mappings);
++	if (kr != KERN_SUCCESS) {
++		goto done;
++	}
++	for (i = 0; i < count; i++) {
++		mappings[i].sms_address = old_mappings[i].sfm_address;
++		mappings[i].sms_size = old_mappings[i].sfm_size;
++		mappings[i].sms_file_offset = old_mappings[i].sfm_file_offset;
++		mappings[i].sms_slide_start = 0;
++		mappings[i].sms_slide_size = 0;
++		mappings[i].sms_max_prot = old_mappings[i].sfm_max_prot & ~VM_PROT_SLIDE;
++		mappings[i].sms_init_prot = old_mappings[i].sfm_init_prot;
++		if (!slide_mapping &&
++		    ((old_mappings[i].sfm_max_prot | old_mappings[i].sfm_init_prot) & VM_PROT_SLIDE)) {
++			slide_mapping = TRUE;
++			mappings[i].sms_max_prot |= VM_PROT_SLIDE;
++			mappings[i].sms_slide_start = (user_addr_t)uap->slide_start;
++			mappings[i].sms_slide_size = (user_addr_t)uap->slide_size;
++		}
++	}
++	shared_files[0].sf_fd = uap->fd;
++	shared_files[0].sf_mappings_count = count;
++	shared_files[0].sf_slide = uap->slide;
++	kr = _shared_region_map_and_slide(p, 1, shared_files, count, mappings);
++done:
++	kfree_data(old_mappings, count * sizeof(old_mappings[0]));
++	kfree_data(mappings, count * sizeof(mappings[0]));
++	kfree_data(shared_files, sizeof(shared_files[0]));
++	return kr;
++}
++
+ int
+ shared_region_map_and_slide_2_np(
+ 	struct proc                                  *p,
