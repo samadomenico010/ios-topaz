@@ -1,0 +1,28 @@
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -625,17 +625,17 @@
+ 		return true;
+ 	}
+ #endif
++#if DEVELOPMENT || DEBUG
++	if (allow_legacy_mach_msg) {
++		/* Honor boot-arg (SLA 0969: also for platform binaries on iOS 12) */
++		return true;
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
+ 	if (task_get_platform_binary(task)) {
+ 		/* Platform binaries must use mach_msg2_trap() */
+ 		return false;
+ 	}
+-
+-#if DEVELOPMENT || DEBUG
+-	if (allow_legacy_mach_msg) {
+-		/* Honor boot-arg */
+-		return true;
+-	}
+-#endif /* DEVELOPMENT || DEBUG */
+ 
+ 	/*
+ 	 * Special rules, due to unfortunate bincompat reasons,
