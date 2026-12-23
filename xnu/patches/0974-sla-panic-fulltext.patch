@@ -1,0 +1,30 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -263,7 +263,14 @@
+ 		return;
+ 	}
+ 	early_panicking = 1;
+-	sweet_early_string("\nSWEET EARLY PANIC: ");
++	/*
++	 * SLA 0974: start panic at row 0 so the full initproc exit reason is
++	 * visible; the follow-up debugger-trap fault no longer overwrites it.
++	 */
++	early_row = 0;
++	early_col = 0;
++	early_started = 0;
++	sweet_early_string("SWEET EARLY PANIC: ");
+ 	va_list copy;
+ 	va_copy(copy, *args);
+ 	_doprnt(fmt, &copy, sweet_early_panic_putc, 16);
+@@ -296,6 +303,10 @@
+     uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+     uint64_t lr, uint64_t sp, uint32_t cpsr)
+ {
++	/* SLA 0974: preserve panic text if the fault happened in the panic trap. */
++	if (early_panicking) {
++		return;
++	}
+ 	/* Bounded trylock: the fault may have interrupted the lock holder. */
+ 	uint64_t state = sweet_early_trylock(200000);
+ 	early_panicking = 1;
