@@ -1,0 +1,121 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -123,7 +123,10 @@
+ 	kSweetFBRequestPowerChange      = 12,
+ 	kSweetFBIsMainDisplay           = 18,
+ 	kSweetFBGetDotPitch             = 28,
++	/* iOS 12 IOMobileFramebuffer.framework selector table */
++	kSweetFBGetColorRemapMode       = 57,
+ 	kSweetFBNotifications           = 72,
++	kSweetFBFrameInfo               = 74,
+ 	kSweetFBGetBlock                = 79,
+ };
+ 
+@@ -1635,6 +1638,7 @@
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
++	bool keepStructOutput = false;
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
+@@ -1673,6 +1677,25 @@
+ 		break;
+ 	case kSweetFBGetDotPitch:
+ 		out[0] = SWEET_FB_DOT_PITCH;
++		outCount = 1;
++		break;
++	case kSweetFBFrameInfo:
++		/*
++		 * iOS 12 selector 74: scalar input is the frame-info index, scalar
++		 * output is the number of supported entries, and the 64-byte
++		 * structure output is a NUL-terminated name. QuartzCore's
++		 * IOMobileFramebufferSupportedFrameInfo() calls index 0 and then
++		 * 1..count-1; without a count it returns NULL. Publish one benign
++		 * entry so QuartzCore never sees a NULL supported-info array.
++		 */
++		if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++			bzero(args->structureOutput, args->structureOutputSize);
++			if (args->structureOutputSize >= 6) {
++				memcpy(args->structureOutput, "sweet", 6);
++			}
++			keepStructOutput = true;
++		}
++		out[0] = 1;
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetBlock:
+@@ -1743,7 +1766,7 @@
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = i < outCount ? out[i] : 0;
+ 	}
+-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++	if (!keepStructOutput && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -942,6 +942,22 @@
+ 	return mr;
+ }
+ 
++static bool
++sweet_mach_name_is(const char *name, const char *want)
++{
++	if (name == NULL) {
++		return false;
++	}
++	while (*want != '\0') {
++		if (*name++ != *want++) {
++			return false;
++		}
++	}
++	return *name == '\0';
++}
++
++static int sweet_mach_logs;
++
+ /*
+  *  Routine:    mach_msg_overwrite_trap [mach trap]
+  *  Purpose:
+@@ -977,6 +993,8 @@
+ 	mach_msg_user_header_t  user_header = {};
+ 	mach_msg_size_t         desc_count = 0;
+ 	mach_port_name_t        sync_send = MACH_PORT_NULL;
++	bool                    sweet_log = false;
++	char                   *sweet_pn = NULL;
+ 
+ 	option32 &= MACH_MSG_OPTION_USER;
+ 	/*
+@@ -992,6 +1010,17 @@
+ 		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count);
+ 		if (mr != MACH_MSG_SUCCESS) {
+ 			return mr;
++		}
++		sweet_pn = proc_name_address(current_proc());
++		bool sweet_bb = sweet_mach_name_is(sweet_pn, "backboardd");
++		bool sweet_disp = (user_header.msgh_id == 0x9d27 ||
++		    user_header.msgh_id == 0x9d8b);
++		if (sweet_disp || (sweet_bb && sweet_mach_logs < 100)) {
++			printf("SWEET MACH: %s id=0x%x opt=0x%x ss=%u rs=%u\n",
++			    sweet_pn ? sweet_pn : "?", user_header.msgh_id,
++			    option32, send_size, rcv_size);
++			sweet_mach_logs++;
++			sweet_log = true;
+ 		}
+ 	}
+ 
+@@ -1029,6 +1058,10 @@
+ 	}
+ 
+ end:
++	if (sweet_log) {
++		printf("SWEET MACH: %s ret=0x%x\n",
++		    sweet_pn ? sweet_pn : "?", mr);
++	}
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
+ 	return mr;
