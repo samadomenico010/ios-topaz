@@ -1,0 +1,23 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1177,6 +1177,19 @@
+ 	exception_type_t           exception = EXC_BREAKPOINT;
+ 	mach_exception_data_type_t codes[2]  = {EXC_ARM_BREAKPOINT};
+ 	mach_msg_type_number_t     numcodes  = 2;
++
++#if defined(SWEET)
++	if (sla_fault_is_armed()) {
++		extern void sweet_early_status(unsigned int slot, const char *text);
++		char bp_st[48];
++		snprintf(bp_st, sizeof(bp_st), "BRK pc=%016llx",
++		    (unsigned long long)get_saved_state_pc(state));
++		sweet_early_status(0, bp_st);
++		snprintf(bp_st, sizeof(bp_st), "BRK lr=%016llx esr=%08x",
++		    (unsigned long long)get_saved_state_lr(state), esr);
++		sweet_early_status(1, bp_st);
++	}
++#endif
+ 
+ #if __has_feature(ptrauth_calls)
+ 	if (ESR_EC(esr) == ESR_EC_BRK_AARCH64 &&
