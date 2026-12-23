@@ -1,0 +1,170 @@
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -13,7 +13,9 @@
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sla_fault_arm(void);
+ unsigned int sla_fault_is_armed(void);
+-void sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr);
++void sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr,
++    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
++    uint64_t lr, uint64_t sp, uint32_t cpsr);
+ void sla_serror_report(uint32_t esr, uint64_t far, uint64_t elr);
+ void sla_irq_report(uint32_t intid, uint32_t cpsr, uint64_t elr);
+ void sla_fiq_report(uint32_t cpsr, uint64_t elr);
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -292,7 +292,9 @@
+ }
+ 
+ static void
+-sla_fault_print(const char *kind, uint32_t esr, uint64_t far, uint64_t elr)
++sla_fault_print(const char *kind, uint32_t esr, uint64_t far, uint64_t elr,
++    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
++    uint64_t lr, uint64_t sp, uint32_t cpsr)
+ {
+ 	/* Bounded trylock: the fault may have interrupted the lock holder. */
+ 	uint64_t state = sweet_early_trylock(200000);
+@@ -307,25 +309,45 @@
+ 	sla_hex32(esr);
+ 	sweet_early_string(" FAR=");
+ 	sla_hex64(far);
+-	sweet_early_string(" ELR=");
++	sweet_early_putc_unlocked('\n');
++	sweet_early_string("ELR=");
+ 	sla_hex64(elr);
++	sweet_early_string(" LR=");
++	sla_hex64(lr);
++	sweet_early_putc_unlocked('\n');
++	sweet_early_string("X0=");
++	sla_hex64(x0);
++	sweet_early_string(" X1=");
++	sla_hex64(x1);
++	sweet_early_putc_unlocked('\n');
++	sweet_early_string("X2=");
++	sla_hex64(x2);
++	sweet_early_string(" X3=");
++	sla_hex64(x3);
++	sweet_early_putc_unlocked('\n');
++	sweet_early_string("SP=");
++	sla_hex64(sp);
++	sweet_early_string(" PSR=");
++	sla_hex32(cpsr);
+ 	sweet_early_putc_unlocked('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_unlock(state);
+ }
+ 
+-/* Kernel-fault screen: draws ESR/ELR/FAR to the framebuffer and spins, before TZ can reset. */
+-void
+-sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr)
+-{
+-	sla_fault_print("FAULT", esr, far, elr);
++/* Kernel-fault screen: draws ESR/FAR/ELR and registers, then spins before TZ can reset. */
++void
++sla_fault_report(uint32_t esr, uint64_t far, uint64_t elr,
++    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
++    uint64_t lr, uint64_t sp, uint32_t cpsr)
++{
++	sla_fault_print("FAULT", esr, far, elr, x0, x1, x2, x3, lr, sp, cpsr);
+ 	for (;;) { __asm__ volatile("wfe"); }
+ }
+ 
+ void
+ sla_serror_report(uint32_t esr, uint64_t far, uint64_t elr)
+ {
+-	sla_fault_print("SERROR", esr, far, elr);
++	sla_fault_print("SERROR", esr, far, elr, 0, 0, 0, 0, 0, 0, 0);
+ 	for (;;) { __asm__ volatile("wfe"); }
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -512,7 +512,11 @@
+ 	arm_saved_state_t    * state = &context->ss;
+ #if defined(SWEET)
+ 	if (sla_fault_is_armed()) {
+-		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(state));
++		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(state),
++		    get_saved_state_reg(state, 0), get_saved_state_reg(state, 1),
++		    get_saved_state_reg(state, 2), get_saved_state_reg(state, 3),
++		    get_saved_state_lr(state), get_saved_state_sp(state),
++		    get_saved_state_cpsr(state));
+ 	}
+ #endif
+ 
+@@ -616,7 +620,11 @@
+ 	if (sla_fault_is_armed() && find_copyio_recovery_entry(&context->ss) == 0) {
+ 		uint32_t cpsr = get_saved_state_cpsr(&context->ss);
+ 		if (!PSR64_IS_USER(cpsr)) {
+-			sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++			sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss),
++			    get_saved_state_reg(&context->ss, 0), get_saved_state_reg(&context->ss, 1),
++			    get_saved_state_reg(&context->ss, 2), get_saved_state_reg(&context->ss, 3),
++			    get_saved_state_lr(&context->ss), get_saved_state_sp(&context->ss),
++			    cpsr);
+ 		}
+ 	}
+ #endif
+@@ -2264,7 +2272,11 @@
+ 	vm_offset_t kernel_stack_bottom, sp;
+ #if defined(SWEET)
+ 	if (sla_fault_is_armed()) {
+-		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss));
++		sla_fault_report(esr, (uint64_t)far, get_saved_state_pc(&context->ss),
++		    get_saved_state_reg(&context->ss, 0), get_saved_state_reg(&context->ss, 1),
++		    get_saved_state_reg(&context->ss, 2), get_saved_state_reg(&context->ss, 3),
++		    get_saved_state_lr(&context->ss), get_saved_state_sp(&context->ss),
++		    get_saved_state_cpsr(&context->ss));
+ 	}
+ #endif
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6924,10 +6924,17 @@
+ 	 */
+ 	size_t path_length = strlen(path) + 1;
+ 	argv0 = scratch_addr;
++#if defined(SLA_GIC_V2)
++	extern void sweet_early_status(unsigned int slot, const char *text);
++	sweet_early_status(1, "LIP:copy path");
++#endif
+ 	error = copyout(path, argv0, path_length);
+ 	if (error) {
+ 		return error;
+ 	}
++#if defined(SLA_GIC_V2)
++	sweet_early_status(1, "LIP:copy argv");
++#endif
+ 
+ 	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
+ 
+@@ -6984,6 +6991,10 @@
+ 	 */
+ 	set_security_token(p);
+ 
++#if defined(SLA_GIC_V2)
++	extern void sweet_early_status(unsigned int slot, const char *text);
++	sweet_early_status(1, "LIP:execve");
++#endif
+ 	return execve(p, &init_exec_args, retval);
+ }
+ 
+@@ -7036,6 +7047,14 @@
+ 	mach_vm_size_t map_page_size = vm_map_page_size(map);
+ 
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
++#if defined(SLA_GIC_V2)
++	{
++		extern void sweet_early_status(unsigned int slot, const char *text);
++		char lip_st[48];
++		snprintf(lip_st, sizeof(lip_st), "LIP:scratch 0x%llx", (unsigned long long)scratch_addr);
++		sweet_early_status(1, lip_st);
++	}
++#endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
