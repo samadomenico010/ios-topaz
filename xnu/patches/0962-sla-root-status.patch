@@ -1,0 +1,36 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -885,9 +885,23 @@
+ #endif
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
++#if defined(SLA_GIC_V2)
++		extern void sweet_early_status(unsigned int slot, const char *text);
++		sweet_early_status(1, "ROOT:vfs_mountroot");
++#endif
+ 		if (0 == (err = vfs_mountroot())) {
++#if defined(SLA_GIC_V2)
++			sweet_early_status(1, "ROOT:MOUNT OK");
++#endif
+ 			break;
+ 		}
++#if defined(SLA_GIC_V2)
++		{
++			char st[48];
++			snprintf(st, sizeof(st), "ROOT:MOUNT FAIL %d", err);
++			sweet_early_status(1, st);
++		}
++#endif
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+ 		if (netboot) {
+@@ -1104,6 +1118,9 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(SLA_GIC_V2)
++	sweet_early_status(0, "ROOT:load_init_program");
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
