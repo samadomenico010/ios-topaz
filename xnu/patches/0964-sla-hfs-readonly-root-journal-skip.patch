@@ -1,0 +1,34 @@
+diff --git a/bsd/sweet_hfs/core/hfs_vfsutils.c b/bsd/sweet_hfs/core/hfs_vfsutils.c
+--- a/bsd/sweet_hfs/core/hfs_vfsutils.c
++++ b/bsd/sweet_hfs/core/hfs_vfsutils.c
+@@ -2886,6 +2886,30 @@
+ 	    return retval;
+ 	}
+ 
++	/*
++	 * SWEET SLA (0964): a read-only root cannot write to the device, so it
++	 * cannot create or replay a journal. If the volume is cleanly unmounted,
++	 * mount it read-only with journaling disabled for this mount instead of
++	 * letting journal_create() fail with EROFS on our read-only eMMC driver.
++	 */
++	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
++		if (!(SWAP_BE32(vhp->attributes) & kHFSVolumeUnmountedMask)) {
++			printf("hfs_late_journal_init: read-only root was not cleanly unmounted\n");
++			buf_brelse(jinfo_bp);
++			SLA_HFS_STATUS("HFS:lj rdonly DIRTY");
++			return EINVAL;
++		}
++		if (HFS_MOUNT_DEBUG) {
++			printf("hfs_late_journal_init: read-only root, skipping journal create/open\n");
++		}
++		hfsmp->jnl = NULL;
++		hfsmp->jvp = NULL;
++		buf_brelse(jinfo_bp);
++		vcb->vcbAtrb &= ~kHFSVolumeJournaledMask;
++		SLA_HFS_STATUS("HFS:lj rdonly OK");
++		return 0;
++	}
++
+ 	if ((jib_flags & kJIJournalNeedInitMask) || recreate_journal) {
+ 		printf("hfs: Initializing the journal (joffset 0x%llx sz 0x%llx)...\n",
+ 			   jib_offset, jib_size);
