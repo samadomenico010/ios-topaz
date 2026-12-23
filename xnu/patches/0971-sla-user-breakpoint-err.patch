@@ -1,0 +1,21 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1182,11 +1182,13 @@
+ 	if (sla_fault_is_armed()) {
+ 		extern void sweet_early_status(unsigned int slot, const char *text);
+ 		char bp_st[48];
+-		snprintf(bp_st, sizeof(bp_st), "BRK pc=%016llx",
+-		    (unsigned long long)get_saved_state_pc(state));
++		snprintf(bp_st, sizeof(bp_st), "BRK pc=%016llx x0=%08x",
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned int)saved_state64(state)->x[0]);
+ 		sweet_early_status(0, bp_st);
+-		snprintf(bp_st, sizeof(bp_st), "BRK lr=%016llx esr=%08x",
+-		    (unsigned long long)get_saved_state_lr(state), esr);
++		snprintf(bp_st, sizeof(bp_st), "BRK lr=%016llx x21=%08x",
++		    (unsigned long long)get_saved_state_lr(state),
++		    (unsigned int)saved_state64(state)->x[21]);
+ 		sweet_early_status(1, bp_st);
+ 	}
+ #endif

@@ -93,7 +93,7 @@ jobs:
         run: |
           bash build.sh 2>&1 | tee build.log
           # SLA: blacktop only warns on a failed patch; fail the job instead.
-          for n in 0010 0012 0140 0141 0142 0143 0153 0154 0155 0156 0951 0952 0953 0954 0955 0956 0957 0958 0959 0960 0961 0962 0963 0964 0965 0966 0967 0968 0969 0970; do
+          for n in 0010 0012 0140 0141 0142 0143 0153 0154 0155 0156 0951 0952 0953 0954 0955 0956 0957 0958 0959 0960 0961 0962 0963 0964 0965 0966 0967 0968 0969 0970 0971; do
             if grep -q "Skipping patch .*${n}-" build.log; then
               echo "::error::critical patch ${n} was skipped"
               exit 1
