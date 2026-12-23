@@ -1,0 +1,72 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -194,6 +194,44 @@
+ 
+ #if DEBUG || DEVELOPMENT
+ static TUNABLE(bool, unentitled_ios_sim_launch, "unentitled_ios_sim_launch", false);
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SLA 0980: iOS 12.4.1 (xnu-4903.270.47) passes the old 144-byte
++ * struct _posix_spawnattr. xnu-8796 changed psa_darwin_role to task_role_t
++ * and inserted fields after psa_max_addr, including psa_platform at 0x6c
++ * (the high half of the old 64-bit psa_max_addr), so xpcproxy's spawns
++ * tripped EXEC_EXIT_REASON_WRONG_PLATFORM. Translate the old layout.
++ */
++struct sla_old_posix_spawnattr {
++	short           psa_flags;
++	short           flags_padding;
++	sigset_t        psa_sigdefault;
++	sigset_t        psa_sigmask;
++	pid_t           psa_pgroup;
++	cpu_type_t      psa_binprefs[NBINPREFS];
++	int             psa_pcontrol;
++	int             psa_apptype;
++	uint64_t        psa_cpumonitor_percent;
++	uint64_t        psa_cpumonitor_interval;
++	uint64_t        psa_reserved;
++	short           psa_jetsam_flags;
++	short           short_padding;
++	int             psa_priority;
++	int             psa_memlimit_active;
++	int             psa_memlimit_inactive;
++	uint64_t        psa_qos_clamp;
++	uint64_t        psa_darwin_role;
++	int             psa_thread_limit;
++	uint64_t        psa_max_addr;
++};
++_Static_assert(offsetof(struct sla_old_posix_spawnattr, psa_darwin_role) == 88,
++    "old spawnattr layout");
++_Static_assert(offsetof(struct sla_old_posix_spawnattr, psa_max_addr) == 104,
++    "old spawnattr layout");
++_Static_assert(sizeof(struct sla_old_posix_spawnattr) == 112,
++    "old spawnattr layout");
++#endif
+ #endif /* DEBUG || DEVELOPMENT */
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+@@ -3570,6 +3608,23 @@
+ 			 * This is a bit fragile: <rdar://problem/16427422>
+ 			 */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			if (spawn_old_args) {
++				struct sla_old_posix_spawnattr old_sa;
++				size_t want = (size_t)MIN((uint64_t)px_args.attr_size,
++				    (uint64_t)sizeof(old_sa));
++				memset(&old_sa, 0, sizeof(old_sa));
++				if ((error = copyin(px_args.attrp, &old_sa, want)) != 0) {
++					goto bad;
++				}
++				/* All fields through psa_qos_clamp have identical offsets. */
++				memcpy(&px_sa, &old_sa,
++				    offsetof(struct sla_old_posix_spawnattr, psa_darwin_role));
++				px_sa.psa_darwin_role = (task_role_t)old_sa.psa_darwin_role;
++				px_sa.psa_thread_limit = old_sa.psa_thread_limit;
++				px_sa.psa_max_addr = old_sa.psa_max_addr;
++			} else
++#endif
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
