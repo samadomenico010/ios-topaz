@@ -1,0 +1,49 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -522,6 +522,22 @@
+ 		if (excpath) {
+ 			*excpath = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+ 		}
++#if defined(SWEET)
++		{
++			extern void sweet_early_status(unsigned int slot, const char *text);
++			const char *ep = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++			const char *bp = ep;
++			const char *q;
++			char xs[48];
++			for (q = ep; *q != '\0'; q++) {
++				if (*q == '/') {
++					bp = q + 1;
++				}
++			}
++			snprintf(xs, sizeof(xs), "X:%s", bp);
++			sweet_early_status(0, xs);
++		}
++#endif
+ 	}
+ 
+ 	return error;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1845,6 +1845,19 @@
+ 	int kr = 0;
+ 	int create_corpse = FALSE;
+ 
++#if defined(SWEET)
++	{
++		extern void sweet_early_status(unsigned int slot, const char *text);
++		char es[48];
++		if (WIFSIGNALED(rv)) {
++			snprintf(es, sizeof(es), "E:%s sig=%d", p->p_comm, WTERMSIG(rv));
++		} else {
++			snprintf(es, sizeof(es), "E:%s code=%d", p->p_comm, WEXITSTATUS(rv));
++		}
++		sweet_early_status(1, es);
++	}
++#endif
++
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
