@@ -1,0 +1,33 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1852,11 +1852,26 @@
+ 			return;
+ 		}
+ 	}
++	/*
++	 * 4 KiB L3 pages, not 2 MiB L2 blocks: this alias shares the low-globals
++	 * L2 table with the kernel VM heap, and pmap_ttne() panics at target_level=3
++	 * when a 4 KiB allocation hits one of our L2 block entries.
++	 */
+ 	for (unsigned int i = 0; i < 6; i++) {
+-		l2[first + i] = (0x90000000ULL + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+-		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+-		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+-		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++		tt_entry_t *l3 = (tt_entry_t *)alloc_ptpage(TRUE);
++		if (l3 == NULL) {
++			return;
++		}
++		bzero((void *)l3, ARM_PGBYTES);
++		uint64_t base = 0x90000000ULL + (uint64_t)i * ARM_TT_L2_SIZE;
++		for (unsigned int j = 0; j < TTE_PGENTRIES; j++) {
++			l3[j] = (base + (uint64_t)j * ARM_PGBYTES) | ARM_TTE_VALID | ARM_TTE_TYPE_L3BLOCK |
++			    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++			    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++			    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++		}
++		l2[first + i] = (kvtophys((vm_offset_t)l3) & ARM_TTE_TABLE_MASK) |
++		    ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
+ 	}
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ 	sweet_early_fb_mapped = true;
