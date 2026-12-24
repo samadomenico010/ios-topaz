@@ -1,0 +1,22 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -441,9 +441,18 @@
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+ 		accel->setName("sgx");
++		/*
++		 * iOS 12 OpenGLES libGFXShared gfxInitializeLibrary() reads
++		 * IOGLESBundleName (and optionally IOGLESMetalBundleName) from each
++		 * accelerator entry, then calls CFStringGetLength() without a NULL
++		 * check. An empty accelerator leaves both unset and crashes
++		 * backboardd in CoreFoundation; select the built-in GL-on-Metal
++		 * renderer bundle so the lookup succeeds.
++		 */
++		accel->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+-			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");
++			IOLog("SWEET FB: IOAcceleratorES published (IOGLESBundleName=AppleMetalGLRenderer)\n");
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accel);
