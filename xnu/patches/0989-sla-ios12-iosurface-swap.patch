@@ -1,0 +1,318 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -53,6 +53,10 @@
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
++	/* iOS 12 IOSurface.framework selectors (see IOSurfaceClient* in 16G102) */
++	kSweetSurfaceRelease12          = 1,
++	kSweetSurfaceLock12             = 2,
++	kSweetSurfaceUnlock12           = 3,
+ 	kSweetSurfaceLookup             = 4,
+ 	kSweetSurfaceSetYCbCrMatrix     = 5,
+ 	kSweetSurfaceWrapClientImage    = 6,
+@@ -61,10 +65,12 @@
+ 	kSweetSurfaceCopyValue          = 10,
+ 	kSweetSurfaceRemoveValue        = 11,
+ 	kSweetSurfaceBindAccel          = 12,
++	kSweetSurfaceLimits             = 13,
+ 	kSweetSurfaceSetPurgeable       = 20,
++	kSweetSurfaceSetBulkAttachments12 = 26,
+ 	kSweetSurfaceSetBulkAttachments = 27,
+-	kSweetSurfaceLimits             = 13,
+-	kSweetSurfaceLookupFromPort     = 34,
++	kSweetSurfaceLookupFromPort12   = 33,
++	kSweetSurfaceLookupFromPort     = 34,   /* iOS 16; iOS 12 CreateMachPort */
+ 	kSweetSurfaceCreatePort         = 35,
+ };
+ 
+@@ -100,7 +106,9 @@
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
+ #define SWEET_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+-#define SWEET_SURFACE_STATE_YCBCR       0x24    /* u32 */
++#define SWEET_SURFACE_STATE_YCBCR       0x1c    /* u32 iOS 12 IOSurfaceClientGetYCbCrMatrix */
++#define SWEET_SURFACE_STATE_DISPLAYABLE 0x25    /* u8 iOS 12 IOSurfaceClientIsDisplayable */
++#define SWEET_SURFACE_STATE_SYSMEM      0x26    /* u8 iOS 12 IOSurfaceClientIsSysMemOnly */
+ #define SWEET_SURFACE_STATE_VSIZE       0x28    /* u32 room the values need when fetched, 0: none */
+ #define SWEET_SURFACE_STATE_BULK        0x30    /* 0x70 bytes of bulk attachments */
+ #define SWEET_SURFACE_BULK_SIZE         0x70
+@@ -429,6 +437,9 @@
+ 		return NULL;
+ 	}
+ 	bzero(s->state->getBytesNoCopy(), SWEET_UPAGE);
++	uint8_t *st = (uint8_t *)s->state->getBytesNoCopy();
++	st[SWEET_SURFACE_STATE_DISPLAYABLE] = 1;    /* iOS 12: IOSurfaceClientIsDisplayable */
++	st[SWEET_SURFACE_STATE_SYSMEM] = 0;         /* iOS 12: IOSurfaceClientIsSysMemOnly */
+ 	return s;
+ }
+ 
+@@ -722,6 +733,10 @@
+ 	IOReturn wrapClient(uint32_t selector, IOExternalMethodArguments *args);
+ 	IOReturn valueCall(uint32_t selector, IOExternalMethodArguments *args);
+ 	IOReturn bulkAttachments(IOExternalMethodArguments *args);
++	IOReturn lockSurface(IOExternalMethodArguments *args);
++	IOReturn unlockSurface(IOExternalMethodArguments *args);
++	IOReturn lookupFromPort(IOExternalMethodArguments *args);
++	IOReturn createPort(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -901,6 +916,7 @@
+ 	out[0x42] = s->elementWidth;
+ 	out[0x43] = s->elementHeight;
+ 	put32(out, 0x44, s->cacheMode);
++	put32(out, 0x48, *sweet_surface_seed(s));       /* iOS 12 IOSurfaceClient seed (+0xa0) */
+ 	put32(out, 0x50, s->parentID);
+ 	put32(out, 0x54, 1);
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+@@ -1361,9 +1377,11 @@
+ }
+ 
+ /*
+- * Bulk attachments (colour space, transfer function, ...): 0x70 bytes, then at
+- * +0x70 their size, +0x78 a mask of the fields that changed, +0x80 the surface
+- * id. The fields, by their bit, are these byte ranges of the 0x70.
++ * Bulk attachments (colour space, transfer function, ...): the first 0x68 bytes
++ * are the fixed struct, then size, changed-field mask and surface id.
++ * iOS 12 (selector 0x1a, 0x80 bytes): size at +0x68, mask +0x70, id +0x78.
++ * iOS 16 (selector 0x1b, 0x84 bytes): size at +0x70, mask +0x78, id +0x80.
++ * The fields, by their bit, are these byte ranges of the struct.
+  */
+ IOReturn
+ IOSurfaceRootUserClient::bulkAttachments(IOExternalMethodArguments *args)
+@@ -1378,15 +1396,21 @@
+ 	uint8_t *in = sweet_struct_in(args, &len);
+ 	SweetSurface *s;
+ 
+-	if (in == NULL || len < 0x84) {
++	if (in == NULL || len < 0x7c) {
+ 		if (in != NULL) {
+ 			IOFreeData(in, len);
+ 		}
+ 		return kIOReturnBadArgument;
+ 	}
+-	memcpy(&size, in + 0x70, 8);
+-	memcpy(&mask, in + 0x78, 8);
+-	memcpy(&id, in + 0x80, 4);
++	if (len >= 0x84) {              /* iOS 16 layout */
++		memcpy(&size, in + 0x70, 8);
++		memcpy(&mask, in + 0x78, 8);
++		memcpy(&id, in + 0x80, 4);
++	} else {                        /* iOS 12 layout: 0x80-byte call */
++		memcpy(&size, in + 0x68, 8);
++		memcpy(&mask, in + 0x70, 8);
++		memcpy(&id, in + 0x78, 4);
++	}
+ 	if (size > SWEET_SURFACE_BULK_SIZE || (s = sweet_surface_copy(id)) == NULL) {
+ 		IOFreeData(in, len);
+ 		return size > SWEET_SURFACE_BULK_SIZE ? kIOReturnBadArgument : kIOReturnNotFound;
+@@ -1488,6 +1512,114 @@
+ 	return ret;
+ }
+ 
++static SweetSurface *sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id);
++
++/* Copy the 12-byte iOS 12 IOSurface lock/unlock struct input { id, options, ... }. */
++static bool
++sweet_surface_lock_input(IOExternalMethodArguments *args, uint32_t *id, uint32_t *options)
++{
++	uint32_t len = 0;
++	uint8_t *in = sweet_struct_in(args, &len);
++	if (in == NULL || len < 8) {
++		if (in != NULL) {
++			IOFreeData(in, len);
++		}
++		return false;
++	}
++	memcpy(id, in, 4);
++	memcpy(options, in + 4, 4);
++	IOFreeData(in, len);
++	return true;
++}
++
++/*
++ * iOS 12 IOSurfaceClientLock (selector 2): return the full lock result for
++ * this client's existing view. IOSurface.framework copies it back over its
++ * IOSurfaceClient unconditionally, so it must contain the real data/state
++ * addresses (the ~0ULL "already yours" sentinel belongs only to create/lookup).
++ */
++IOReturn
++IOSurfaceRootUserClient::lockSurface(IOExternalMethodArguments *args)
++{
++	uint32_t id, options;
++	if (!sweet_surface_lock_input(args, &id, &options)) {
++		return kIOReturnBadArgument;
++	}
++	(void)options;
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	if (ref != NULL) {
++		ref->retain();
++	}
++	IOLockUnlock(fLock);
++	IOReturn ret = kIOReturnNotFound;
++	if (ref != NULL) {
++		uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
++		if (out == NULL) {
++			ret = kIOReturnNoMemory;
++		} else {
++			sweet_surface_fill_result(s, ref, out);
++			ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
++			IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
++		}
++		ref->release();
++	}
++	s->release();
++	return ret;
++}
++
++/* iOS 12 IOSurfaceClientUnlock (selector 3): bump unless read-only, return 4-byte seed. */
++IOReturn
++IOSurfaceRootUserClient::unlockSurface(IOExternalMethodArguments *args)
++{
++	uint32_t id, options;
++	if (!sweet_surface_lock_input(args, &id, &options)) {
++		return kIOReturnBadArgument;
++	}
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	uint32_t seed = (options & kIOSurfaceLockReadOnly) ? *sweet_surface_seed(s) :
++	    OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed(s)) + 1;
++	IOReturn ret = sweet_struct_out(args, &seed, sizeof(seed));
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::lookupFromPort(IOExternalMethodArguments *args)
++{
++	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++	OSObject *obj = NULL;
++	IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
++	SweetSurface *s = OSDynamicCast(SweetSurface, obj);
++	if (ret == kIOReturnSuccess) {
++		ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
++	}
++	OSSafeReleaseNULL(obj);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::createPort(IOExternalMethodArguments *args)
++{
++	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++	SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
++	if (s == NULL || args->scalarOutputCount < 1) {
++		OSSafeReleaseNULL(s);
++		return kIOReturnNotFound;
++	}
++	args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
++	args->scalarOutputCount = 1;
++	s->release();
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -1506,11 +1638,21 @@
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
++	case kSweetSurfaceRelease12:
++		sweet_surf_log_once("sel", selector);
++		return trapRelease((void *)(uintptr_t)arg0, NULL, NULL, NULL, NULL, NULL);
++	case kSweetSurfaceLock12:
++		sweet_surf_log_once("sel", selector);
++		return lockSurface(args);
++	case kSweetSurfaceUnlock12:
++		sweet_surf_log_once("sel", selector);
++		return unlockSurface(args);
+ 	case kSweetSurfaceSetValue:
+ 	case kSweetSurfaceCopyValue:
+ 	case kSweetSurfaceRemoveValue:
+ 		sweet_surf_log_once("sel", selector);
+ 		return valueCall(selector, args);
++	case kSweetSurfaceSetBulkAttachments12:
+ 	case kSweetSurfaceSetBulkAttachments:
+ 		sweet_surf_log_once("sel", selector);
+ 		return bulkAttachments(args);
+@@ -1556,29 +1698,23 @@
+ 		sweet_surf_log_once("sel", selector);
+ 		return ret;
+ 	}
++	case kSweetSurfaceLookupFromPort12:
++		sweet_surf_log_once("sel", selector);
++		return lookupFromPort(args);
+ 	case kSweetSurfaceLookupFromPort: {
+-		OSObject *obj = NULL;
+-		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
+-		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
+-		if (ret == kIOReturnSuccess) {
+-			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
+-		}
+-		OSSafeReleaseNULL(obj);
++		/*
++		 * iOS 16: selector 34 = LookupFromMachPort (lock result output).
++		 * iOS 12: selector 34 = CreateMachPort (one scalar output, no lock result).
++		 */
++		bool wantsLockResult = (args->structureOutputDescriptor != NULL &&
++		    args->structureOutputDescriptor->getLength() >= SWEET_SURFACE_RESULT_SIZE) ||
++		    (args->structureOutput != NULL && args->structureOutputSize >= SWEET_SURFACE_RESULT_SIZE);
+ 		sweet_surf_log_once("sel", selector);
+-		return ret;
++		return (!wantsLockResult && args->scalarOutputCount >= 1) ? createPort(args) : lookupFromPort(args);
+ 	}
+-	case kSweetSurfaceCreatePort: {
+-		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+-		if (s == NULL || args->scalarOutputCount < 1) {
+-			OSSafeReleaseNULL(s);
+-			return kIOReturnNotFound;
+-		}
+-		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
+-		args->scalarOutputCount = 1;
+-		s->release();
++	case kSweetSurfaceCreatePort:
+ 		sweet_surf_log_once("sel", selector);
+-		return kIOReturnSuccess;
+-	}
++		return createPort(args);
+ 	default:
+ 		/*
+ 		 * A call that answers with a lock result (wrap client image 6 and
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -131,6 +131,8 @@
+ };
+ 
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
++/* iOS 12 QuartzCore sends a shorter SwapEnd record (632 bytes); its fields are the same prefix. */
++#define SWEET_FB_SWAP_REC_SIZE_IOS12    0x278
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_FADE_STEPS             30      /* ~0.5 s at 60 Hz */
+ #define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
+@@ -1663,11 +1665,15 @@
+ 	case kSweetFBSwapEnd: {
+ 		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 		if (args->structureInputDescriptor != NULL ||
+-		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
++		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE_IOS12) {
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
+-		memcpy(rec, args->structureInput, sizeof(rec));
++		/* iOS 12 sends 0x278 bytes; iOS 16 sends 0x46c. Zero-pad the shorter one. */
++		bzero(rec, sizeof(rec));
++		uint32_t copy = args->structureInputSize < sizeof(rec) ?
++		    args->structureInputSize : (uint32_t)sizeof(rec);
++		memcpy(rec, args->structureInput, copy);
+ 		fFB->swap(rec);
+ 		break;
+ 	}
