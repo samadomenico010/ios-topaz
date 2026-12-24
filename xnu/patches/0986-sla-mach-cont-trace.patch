@@ -1,0 +1,105 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -387,18 +387,89 @@
+ 	return mach_msg_receive_results_kevent(NULL, NULL, NULL, NULL);
+ }
+ 
++extern char *proc_name_address(struct proc *p);
++
++static bool sweet_mach_name_is(const char *name, const char *want);
++static void sweet_mach_scan_strings(const void *vbuf, size_t len, char *out, size_t outsz);
++static int sweet_mach_rx_logs;
++
+ void
+ mach_msg_receive_continue(void)
+ {
+ 	mach_msg_return_t mr;
+ 	thread_t self = current_thread();
++	bool sweet_peek = (self->ith_state == MACH_PEEK_READY);
++	char *sweet_pn = proc_name_address(current_proc());
++	bool sweet_bb = sweet_mach_name_is(sweet_pn, "backboardd");
+ 
+ 	ipc_port_thread_group_unblocked();
+-	if (self->ith_state == MACH_PEEK_READY) {
++	if (sweet_peek) {
+ 		mr = MACH_PEEK_READY;
+ 	} else {
+ 		mr = mach_msg_receive_results();
+ 	}
++	if (!sweet_peek && sweet_bb && sweet_mach_rx_logs < 500) {
++		char rbuf[512];
++		char rstr[96];
++		mach_msg_size_t bsize = (mach_msg_size_t)self->ith_max_msize;
++		mach_msg_size_t clen = bsize;
++		mach_msg_size_t hsize = 0;
++		mach_msg_size_t plen = 0;
++		unsigned int rid = 0;
++		rstr[0] = '\0';
++		if (mr == MACH_MSG_SUCCESS && self->ith_msg_addr != 0 &&
++		    clen >= sizeof(mach_msg_user_header_t)) {
++			if (clen > sizeof(rbuf)) {
++				clen = sizeof(rbuf);
++			}
++			if (copyinmsg(self->ith_msg_addr, rbuf, clen) == 0) {
++				mach_msg_user_header_t rh;
++				memcpy(&rh, rbuf, sizeof(rh));
++				rid = (unsigned int)rh.msgh_id;
++				hsize = (mach_msg_size_t)rh.msgh_size;
++				mach_msg_size_t hdr = sizeof(mach_msg_user_header_t);
++				if (hsize > hdr && hsize <= clen) {
++					plen = hsize - hdr;
++				} else if (clen > hdr) {
++					plen = clen - hdr;
++				}
++				if (plen > 0) {
++					sweet_mach_scan_strings(
++					    rbuf + hdr, plen, rstr, sizeof(rstr));
++				}
++			}
++		}
++		printf("SWEET MC: %s th=0x%lx mr=0x%x bs=%u hs=%u id=0x%x str=%s\n",
++		    sweet_pn ? sweet_pn : "?", (unsigned long)self, mr,
++		    bsize, hsize, rid, rstr);
++		if (plen > 0 && plen <= 128 &&
++		    (rstr[0] != '\0' || rid == 0x10000000 || rid == 0x20000000)) {
++			static const char hd[] = "0123456789abcdef";
++			mach_msg_size_t off = 0;
++			while (off < plen) {
++				char hx[3 * 20 + 1];
++				size_t hn = 0;
++				mach_msg_size_t chunk = plen - off;
++				if (chunk > 20) {
++					chunk = 20;
++				}
++				for (mach_msg_size_t k = 0; k < chunk; k++) {
++					unsigned char bv = (unsigned char)
++					    rbuf[sizeof(mach_msg_user_header_t) + off + k];
++					hx[hn++] = hd[bv >> 4];
++					hx[hn++] = hd[bv & 0xf];
++					if (k + 1 < chunk) {
++						hx[hn++] = ' ';
++					}
++				}
++				hx[hn] = '\0';
++				printf("SWEET MH: th=0x%lx o=%u %s\n",
++				    (unsigned long)self, off, hx);
++				off += chunk;
++			}
++		}
++		sweet_mach_rx_logs++;
++	}
+ 	thread_syscall_return(mr);
+ }
+ 
+@@ -1119,8 +1190,9 @@
+ 		    sweet_mach_contains(sweet_str, "CARenderServer");
+ 		if (sweet_disp || sweet_hit ||
+ 		    (sweet_xpc && sweet_mach_logs < 4000)) {
+-			printf("SWEET MACH: %s id=0x%x opt=0x%x ss=%u rs=%u rp=0x%x lp=0x%x atpid=%u%s%s\n",
+-			    sweet_pn ? sweet_pn : "?", user_header.msgh_id,
++			printf("SWEET MACH: %s th=0x%lx id=0x%x opt=0x%x ss=%u rs=%u rp=0x%x lp=0x%x atpid=%u%s%s\n",
++			    sweet_pn ? sweet_pn : "?", (unsigned long)current_thread(),
++			    user_header.msgh_id,
+ 			    option32, send_size, rcv_size,
+ 			    user_header.msgh_remote_port,
+ 			    user_header.msgh_local_port,
