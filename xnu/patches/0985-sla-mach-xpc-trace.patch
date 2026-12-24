@@ -1,0 +1,208 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -958,6 +958,73 @@
+ 
+ static int sweet_mach_logs;
+ 
++static bool
++sweet_mach_contains(const char *hay, const char *needle)
++{
++	if (needle == NULL || *needle == '\0') {
++		return true;
++	}
++	if (hay == NULL) {
++		return false;
++	}
++	for (; *hay != '\0'; hay++) {
++		const char *h = hay;
++		const char *n = needle;
++		while (*h != '\0' && *n != '\0' && *h == *n) {
++			h++;
++			n++;
++		}
++		if (*n == '\0') {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++sweet_mach_scan_strings(const void *vbuf, size_t len, char *out, size_t outsz)
++{
++	const unsigned char *buf = vbuf;
++	size_t oi = 0;
++	size_t i = 0;
++	bool first = true;
++
++	if (outsz == 0) {
++		return;
++	}
++	while (i < len) {
++		size_t start;
++		size_t slen;
++		unsigned char c = buf[i];
++		if (c < 0x20 || c > 0x7e) {
++			i++;
++			continue;
++		}
++		start = i;
++		while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7e) {
++			i++;
++		}
++		slen = i - start;
++		if (slen < 4) {
++			continue;
++		}
++		if (!first) {
++			if (oi + 1 >= outsz - 1) {
++				break;
++			}
++			out[oi++] = '|';
++		}
++		first = false;
++		for (size_t k = 0; k < slen && oi < outsz - 1; k++) {
++			out[oi++] = (char)buf[start + k];
++		}
++		if (oi >= outsz - 1) {
++			break;
++		}
++	}
++	out[oi] = '\0';
++}
++
+ /*
+  *  Routine:    mach_msg_overwrite_trap [mach trap]
+  *  Purpose:
+@@ -995,6 +1062,15 @@
+ 	mach_port_name_t        sync_send = MACH_PORT_NULL;
+ 	bool                    sweet_log = false;
+ 	char                   *sweet_pn = NULL;
++	bool                    sweet_bb = false;
++	bool                    sweet_xpc = false;
++	bool                    sweet_target = false;
++	char                    sweet_str[160];
++	bool                    sweet_have_send = false;
++	mach_msg_size_t         sweet_send_size = 0;
++	mach_msg_option_t       sweet_option = 0;
++	mach_msg_size_t         sweet_rsize = 0;
++	unsigned int            sweet_id = 0;
+ 
+ 	option32 &= MACH_MSG_OPTION_USER;
+ 	/*
+@@ -1012,16 +1088,52 @@
+ 			return mr;
+ 		}
+ 		sweet_pn = proc_name_address(current_proc());
+-		bool sweet_bb = sweet_mach_name_is(sweet_pn, "backboardd");
++		sweet_bb = sweet_mach_name_is(sweet_pn, "backboardd");
+ 		bool sweet_disp = (user_header.msgh_id == 0x9d27 ||
+ 		    user_header.msgh_id == 0x9d8b);
+-		if (sweet_disp || (sweet_bb && sweet_mach_logs < 100)) {
+-			printf("SWEET MACH: %s id=0x%x opt=0x%x ss=%u rs=%u\n",
++		sweet_xpc = sweet_bb && (user_header.msgh_id == 0x10000000 ||
++		    user_header.msgh_id == 0x20000000 ||
++		    user_header.msgh_id == 0x77303074);
++		sweet_str[0] = '\0';
++		if (sweet_bb && !sweet_disp) {
++			char sbuf[512];
++			mach_msg_size_t slen = send_size;
++			if (slen > sizeof(sbuf)) {
++				slen = sizeof(sbuf);
++			}
++			if (slen > sizeof(mach_msg_user_header_t) &&
++			    copyinmsg(msg_addr, sbuf, slen) == 0) {
++				sweet_mach_scan_strings(
++				    sbuf + sizeof(mach_msg_user_header_t),
++				    slen - sizeof(mach_msg_user_header_t),
++				    sweet_str, sizeof(sweet_str));
++			}
++		}
++		bool sweet_hit = (sweet_str[0] != '\0') &&
++		    (sweet_mach_contains(sweet_str, "CARenderServer") ||
++		    sweet_mach_contains(sweet_str, "com.apple") ||
++		    sweet_mach_contains(sweet_str, "bootstrap") ||
++		    sweet_mach_contains(sweet_str, "Bootstrap") ||
++		    sweet_mach_contains(sweet_str, "CheckIn"));
++		sweet_target = (sweet_str[0] != '\0') &&
++		    sweet_mach_contains(sweet_str, "CARenderServer");
++		if (sweet_disp || sweet_hit ||
++		    (sweet_xpc && sweet_mach_logs < 4000)) {
++			printf("SWEET MACH: %s id=0x%x opt=0x%x ss=%u rs=%u rp=0x%x lp=0x%x atpid=%u%s%s\n",
+ 			    sweet_pn ? sweet_pn : "?", user_header.msgh_id,
+-			    option32, send_size, rcv_size);
++			    option32, send_size, rcv_size,
++			    user_header.msgh_remote_port,
++			    user_header.msgh_local_port,
++			    task_get_audit_token(current_task())->val[5],
++			    sweet_str[0] != '\0' ? " str=" : "", sweet_str);
+ 			sweet_mach_logs++;
+ 			sweet_log = true;
+ 		}
++		sweet_have_send = true;
++		sweet_send_size = send_size;
++		sweet_option = option32;
++		sweet_rsize = rcv_size;
++		sweet_id = (unsigned int)user_header.msgh_id;
+ 	}
+ 
+ 	if (option32 & MACH_SEND_MSG) {
+@@ -1055,12 +1167,58 @@
+ 		}
+ 		mr = mach_msg_trap_receive(msg_addr, 0, (mach_msg_option64_t)option32,
+ 		    msg_timeout, sync_send, rcv_size, 0, rcv_name);
++		if (mr == MACH_MSG_SUCCESS && sweet_bb && sweet_xpc) {
++			char rbuf[512];
++			mach_msg_size_t rlen = rcv_size;
++			if (rlen > sizeof(rbuf)) {
++				rlen = sizeof(rbuf);
++			}
++			if (rlen > sizeof(mach_msg_user_header_t) &&
++			    copyinmsg(msg_addr, rbuf, rlen) == 0) {
++				mach_msg_user_header_t rh;
++				char rstr[160];
++				memcpy(&rh, rbuf, sizeof(rh));
++				rstr[0] = '\0';
++				sweet_mach_scan_strings(
++				    rbuf + sizeof(mach_msg_user_header_t),
++				    rlen - sizeof(mach_msg_user_header_t),
++				    rstr, sizeof(rstr));
++				printf("SWEET MACH RX: %s id=0x%x str=%s\n",
++				    sweet_pn ? sweet_pn : "?", rh.msgh_id,
++				    rstr);
++				if (sweet_target) {
++					static const char hd[] = "0123456789abcdef";
++					char hx[3 * 48 + 1];
++					size_t hn = 0;
++					size_t hlen = rlen - sizeof(mach_msg_user_header_t);
++					if (hlen > 48) {
++						hlen = 48;
++					}
++					for (size_t k = 0; k < hlen && hn + 3 < sizeof(hx); k++) {
++						unsigned char bv = (unsigned char)
++						    rbuf[sizeof(mach_msg_user_header_t) + k];
++						hx[hn++] = hd[bv >> 4];
++						hx[hn++] = hd[bv & 0xf];
++						if (k + 1 < hlen) {
++							hx[hn++] = ' ';
++						}
++					}
++					hx[hn] = '\0';
++					printf("SWEET MACH RXH: %s %s\n",
++					    sweet_pn ? sweet_pn : "?", hx);
++				}
++			}
++		}
+ 	}
+ 
+ end:
+ 	if (sweet_log) {
+ 		printf("SWEET MACH: %s ret=0x%x\n",
+ 		    sweet_pn ? sweet_pn : "?", mr);
++	} else if (sweet_have_send && sweet_bb && mr != MACH_MSG_SUCCESS) {
++		printf("SWEET MACHERR: %s id=0x%x opt=0x%x ss=%u rs=%u ret=0x%x\n",
++		    sweet_pn ? sweet_pn : "?", sweet_id, sweet_option,
++		    sweet_send_size, sweet_rsize, mr);
+ 	}
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
