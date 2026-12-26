@@ -1,0 +1,148 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -192,6 +192,7 @@
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	bool          fSwapIOS12;       /* latest SwapEnd record uses the 0x278-byte iOS 12 layout */
+ 	/* topaz direct MDP scanout (VIG0 / CTL0 from TopazGpuW disp.c) */
+ 	volatile uint32_t *fVig0 = NULL;
+ 	volatile uint32_t *fCtl0 = NULL;
+@@ -328,6 +329,7 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	fSwapIOS12 = false;
+ 	topaz_modem_init();
+ 	topaz_audio_init();
+ 	sweet_amfi_service_init();
+@@ -805,6 +807,48 @@
+ 	return v;
+ }
+ 
++/*
++ * SwapEnd record layouts. iOS 16 uses 0x46c bytes with four layers:
++ *   swapID 0x50, surface[4] 0x54, source[4] 0x64, dest[4] 0xc4, set mask 0x104.
++ * iOS 12 (16G102) uses 0x278 bytes with three layers (IOMobileFramebuffer.framework
++ * kern_SwapSetLayer / SwapBegin / SwapSetBackgroundColor):
++ *   swapID 0x40, surface[3] 0x44, source[3] 0x50, dest[3] 0x98,
++ *   set mask 0xc8, cleared mask 0xcc.
++ * The masks are bit-per-layer; a null SetLayer sets both, a non-null one only set.
++ */
++static inline uint32_t
++sweet_swap_id(const uint8_t *rec, bool ios12)
++{
++	return get32(rec, ios12 ? 0x40 : 0x50);
++}
++
++static inline uint32_t
++sweet_swap_mask(const uint8_t *rec, bool ios12)
++{
++	if (ios12) {
++		return get32(rec, 0xc8) & ~get32(rec, 0xcc);
++	}
++	return get32(rec, 0x104);
++}
++
++static inline uint32_t
++sweet_swap_surface(const uint8_t *rec, bool ios12, uint32_t layer)
++{
++	return get32(rec, (ios12 ? 0x44 : 0x54) + 4 * layer);
++}
++
++static inline const uint8_t *
++sweet_swap_source(const uint8_t *rec, bool ios12, uint32_t layer)
++{
++	return rec + (ios12 ? 0x50 : 0x64) + 16 * layer;
++}
++
++static inline const uint8_t *
++sweet_swap_dest(const uint8_t *rec, bool ios12, uint32_t layer)
++{
++	return rec + (ios12 ? 0x98 : 0xc4) + 16 * layer;
++}
++
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
+@@ -871,9 +915,9 @@
+ {
+ 	sweet_fps_count();
+ 	SweetSurface *held[4] = {};
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = sweet_swap_mask(rec, fSwapIOS12);
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+-		uint32_t sid = get32(rec, 0x54 + 4 * i);
++		uint32_t sid = sweet_swap_surface(rec, fSwapIOS12, i);
+ 		if ((mask & (1u << i)) && sid != 0 && (held[i] = sweet_surface_copy(sid)) != NULL) {
+ 			if (!sweet_fb_nohold()) {
+ 				sweet_hold(held[i], true);
+@@ -916,7 +960,7 @@
+ bool
+ AppleCLCD::directEligible(const uint8_t *rec, SweetSurface **held)
+ {
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = sweet_swap_mask(rec, fSwapIOS12);
+ 	int layer = -1;
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+ 		if (mask & (1u << i)) {
+@@ -1354,9 +1398,9 @@
+ 	if (fVig0 == NULL) {
+ 		return false;
+ 	}
+-	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
++	uint32_t mask = sweet_swap_mask(rec, fSwapIOS12), layer = 32, n = 0;
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+-		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++		if ((mask & (1u << i)) && sweet_swap_surface(rec, fSwapIOS12, i) != 0) {
+ 			layer = i;
+ 			n++;
+ 		}
+@@ -1364,7 +1408,7 @@
+ 	if (n != 1) {
+ 		return false;
+ 	}
+-	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
++	SweetSurface *s = sweet_surface_copy(sweet_swap_surface(rec, fSwapIOS12, layer));
+ 	if (s == NULL) {
+ 		return false;
+ 	}
+@@ -1419,7 +1463,7 @@
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+-	uint32_t mask = get32(rec, 0x104);
++	uint32_t mask = sweet_swap_mask(rec, fSwapIOS12);
+ 	static int console_only = -1;
+ 
+ 	/* boot-arg sweetfb_console=1: debugging, the panel keeps showing the kernel console */
+@@ -1486,9 +1530,9 @@
+ 	}
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+-		uint32_t id = get32(rec, 0x54 + 4 * layer);
+-		const uint8_t *a = rec + 0x64 + 16 * layer;
+-		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		uint32_t id = sweet_swap_surface(rec, fSwapIOS12, layer);
++		const uint8_t *a = sweet_swap_source(rec, fSwapIOS12, layer);
++		const uint8_t *b = sweet_swap_dest(rec, fSwapIOS12, layer);
+ 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+@@ -1500,7 +1544,7 @@
+ 		if (sweet_fb_swaps_logged < 16) {
+ 			sweet_fb_swaps_logged++;
+ 			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+-			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    sweet_swap_id(rec, fSwapIOS12), layer, id, s ? s->width : 0, s ? s->height : 0,
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+@@ -1674,6 +1718,7 @@
+ 		uint32_t copy = args->structureInputSize < sizeof(rec) ?
+ 		    args->structureInputSize : (uint32_t)sizeof(rec);
+ 		memcpy(rec, args->structureInput, copy);
++		fFB->fSwapIOS12 = args->structureInputSize <= SWEET_FB_SWAP_REC_SIZE_IOS12;
+ 		fFB->swap(rec);
+ 		break;
+ 	}
