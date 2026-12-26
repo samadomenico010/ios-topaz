@@ -1,0 +1,24 @@
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -2060,8 +2060,20 @@
+ 		wq_death_max_load = (uint16_t)fls(num_cpus) + 1;
+ 
+ 		for (thread_qos_t qos = WORKQ_THREAD_QOS_MIN; qos <= WORKQ_THREAD_QOS_MAX; qos++) {
+-			wq_max_parallelism[_wq_bucket(qos)] =
++			uint32_t parallelism =
+ 			    qos_max_parallelism(qos, QOS_PARALLELISM_COUNT_LOGICAL);
++			/*
++			 * SLA: iOS 12 libdispatch nests dispatch_sync/
++			 * dispatch_barrier_async inside a workqueue worker
++			 * (e.g. profiled's MCCloudConfiguration). With cpus=1
++			 * logical_cpu is 1 and the workqueue admits only one
++			 * same-QoS worker, deadlocking the nested dispatch.
++			 * Keep at least 4 slots per QoS class.
++			 */
++			if (parallelism < 4) {
++				parallelism = 4;
++			}
++			wq_max_parallelism[_wq_bucket(qos)] = parallelism;
+ 		}
+ 
+ 		wq_max_cooperative_threads = num_cpus;
