@@ -1,0 +1,270 @@
+diff --git a/bsd/dev/sweet_sla_keys.c b/bsd/dev/sweet_sla_keys.c
+index a95de1d..2f84fa1 100644
+--- a/bsd/dev/sweet_sla_keys.c
++++ b/bsd/dev/sweet_sla_keys.c
+@@ -134,6 +134,62 @@ sk_spmi_read_pon(uint8_t *out)
+ 	return 0;
+ }
+ 
++/* Read one byte from (sid, pid, offset) via the observer channel. */
++static int
++sk_spmi_read_reg(unsigned sid, unsigned pid, unsigned off, uint8_t *out)
++{
++	unsigned ch = sk_spmi_find_channel(sid, pid);
++	if (ch == ~0u) {
++		return ENXIO;
++	}
++	vm_offset_t obs = ml_io_map(SLA_SPMI_OBS_PA +
++	    (vm_offset_t)ch * SLA_SPMI_OBS_STRIDE, 0x1000);
++	if (!obs) {
++		return ENOMEM;
++	}
++	sk_wr(obs, SLA_SPMI_OBS_CFG, 0);
++	uint32_t cmd = (SLA_SPMI_OP_READ_LONG << 27) |
++	    ((off & 0xffu) << 4);
++	sk_wr(obs, SLA_SPMI_OBS_CMD0, cmd);
++	uint32_t st = 0;
++	for (unsigned i = 0; i < 1000; i++) {
++		st = sk_rd(obs, SLA_SPMI_OBS_STS);
++		if (st != 0) {
++			break;
++		}
++		delay(1);
++	}
++	if (st != 1u) {
++		return EIO;
++	}
++	*out = (uint8_t)(sk_rd(obs, SLA_SPMI_OBS_RDATA) & 0xffu);
++	return 0;
++}
++
++static void
++sk_pmic_diag(void)
++{
++	static const struct {
++		const char *name;
++		unsigned pid;
++	} rails[] = {
++		{ "L2", 0x41 }, { "L5", 0x44 }, { "L6", 0x45 },
++		{ "L7", 0x46 }, { "L8", 0x47 }, { "L10", 0x49 },
++		{ "L13", 0x4c }, { "L16", 0x4f }, { "L17", 0x50 },
++	};
++	printf("SLA PMIC:");
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
++		uint8_t v = 0;
++		int e = sk_spmi_read_reg(1, rails[i].pid, 0x46, &v);
++		if (e == 0) {
++			printf(" %s=%#x", rails[i].name, v);
++		} else {
++			printf(" %s=err%d", rails[i].name, e);
++		}
++	}
++	printf("\n");
++}
++
+ static void
+ sla_keys_thread(void *arg __unused, wait_result_t result __unused)
+ {
+@@ -146,6 +202,7 @@ sla_keys_thread(void *arg __unused, wait_result_t result __unused)
+ 	printf("SLA KEYS: gpio91=%d pon=%#x/%d arb=%#x channel=%d\n",
+ 	    gpio, pon, pok, sk_rd(sla_spmi_core, 0),
+ 	    sla_pon_channel == ~0u ? -1 : (int)sla_pon_channel);
++	sk_pmic_diag();
+ 
+ 	for (;;) {
+ 		uint8_t p = 0;
+diff --git a/bsd/dev/sweet_sla_touch.c b/bsd/dev/sweet_sla_touch.c
+index f098b9b..45c161b 100644
+--- a/bsd/dev/sweet_sla_touch.c
++++ b/bsd/dev/sweet_sla_touch.c
+@@ -52,6 +52,10 @@ static vm_offset_t sla_touch_tlmm;
+ static int sla_touch_sleep_chan;
+ static bool sla_touch_started;
+ static uint8_t sla_touch_addr = SLA_GDX_ADDR;
++static unsigned i2c_dly_us = 8;
++static unsigned i2c_dly2_us = 4;
++static unsigned i2c_pull = 3;
++static int i2c_reason;	/* 0 ok, 1 scl stuck, 2 nack, 3 sda stuck, 4 bus */
+ 
+ static uint32_t
+ st_rd(uint32_t off)
+@@ -114,9 +118,9 @@ st_dump_pins(const char *tag)
+ 	    st_rd(SLA_GPIO_IRQ * 0x1000u), st_pin_level(SLA_GPIO_IRQ));
+ }
+ 
+-/* A slow ~50 kHz bit clock: the GT917D answered much slower sysfs bit-banging in TWRP. */
+-#define I2C_DLY()	delay(8)
+-#define I2C_DLY2()	delay(4)
++/* Slow ~50 kHz baseline; fallback attempts slow down further. */
++#define I2C_DLY()	delay(i2c_dly_us)
++#define I2C_DLY2()	delay(i2c_dly2_us)
+ 
+ static void i2c_stop(void);
+ 
+@@ -124,13 +128,33 @@ static void i2c_stop(void);
+ static void
+ i2c_high(unsigned pin)
+ {
+-	st_gpio(pin, 0, 3, 3, false, false);
++	st_gpio(pin, 0, i2c_pull, 3, false, false);
+ }
+ 
+ static void
+ i2c_low(unsigned pin)
+ {
+-	st_gpio(pin, 0, 3, 3, true, false);
++	st_gpio(pin, 0, i2c_pull, 3, true, false);
++}
++
++static void
++st_pin_selftest(void)
++{
++	st_gpio(SLA_GPIO_SDA, 0, 3, 3, true, false);
++	int sda_low = st_pin_level(SLA_GPIO_SDA);
++	st_gpio(SLA_GPIO_SDA, 0, 3, 3, false, false);
++	int sda_high = st_pin_level(SLA_GPIO_SDA);
++	st_gpio(SLA_GPIO_SCL, 0, 3, 3, true, false);
++	int scl_low = st_pin_level(SLA_GPIO_SCL);
++	st_gpio(SLA_GPIO_SCL, 0, 3, 3, false, false);
++	int scl_high = st_pin_level(SLA_GPIO_SCL);
++	st_gpio(SLA_GPIO_RST, 0, 3, 3, true, false);
++	int rst_low = st_pin_level(SLA_GPIO_RST);
++	st_gpio(SLA_GPIO_RST, 0, 3, 3, true, true);
++	int rst_high = st_pin_level(SLA_GPIO_RST);
++	st_gpio(SLA_GPIO_RST, 0, 3, 3, false, false);
++	printf("SLA TOUCH: selftest sda=%d/%d scl=%d/%d rst=%d/%d (low/high)\n",
++	    sda_low, sda_high, scl_low, scl_high, rst_low, rst_high);
+ }
+ 
+ static bool
+@@ -144,6 +168,7 @@ i2c_scl_release(void)
+ 		}
+ 		delay(4);
+ 	}
++	i2c_reason = 1;
+ 	return false;
+ }
+ 
+@@ -165,7 +190,11 @@ i2c_bus_recover(void)
+ 	}
+ 	i2c_stop();
+ 	delay(50);
+-	return st_pin_level(SLA_GPIO_SDA) && st_pin_level(SLA_GPIO_SCL);
++	bool ok = st_pin_level(SLA_GPIO_SDA) && st_pin_level(SLA_GPIO_SCL);
++	if (!ok) {
++		i2c_reason = 4;
++	}
++	return ok;
+ }
+ 
+ /* Bus-free check followed by START: SDA falls while SCL is high. */
+@@ -180,6 +209,7 @@ i2c_start(void)
+ 	I2C_DLY();
+ 	if (!st_pin_level(SLA_GPIO_SDA)) {
+ 		i2c_low(SLA_GPIO_SCL);
++		i2c_reason = 3;
+ 		return false;
+ 	}
+ 	i2c_low(SLA_GPIO_SDA);
+@@ -244,6 +274,9 @@ i2c_write_byte(uint8_t b)
+ 	}
+ 	I2C_DLY2();
+ 	bool ack = !st_pin_level(SLA_GPIO_SDA);
++	if (!ack) {
++		i2c_reason = 2;
++	}
+ 	i2c_low(SLA_GPIO_SCL);
+ 	I2C_DLY();
+ 	return ack;
+@@ -284,6 +317,7 @@ static int
+ goodix_read(uint16_t reg, uint8_t *buf, unsigned len)
+ {
+ 	uint8_t a = sla_touch_addr;
++	i2c_reason = 0;
+ 	if (!i2c_bus_recover()) {
+ 		return -101;
+ 	}
+@@ -324,6 +358,7 @@ static int
+ goodix_write(uint16_t reg, const uint8_t *buf, unsigned len)
+ {
+ 	uint8_t a = sla_touch_addr;
++	i2c_reason = 0;
+ 	if (!i2c_bus_recover()) {
+ 		return -201;
+ 	}
+@@ -353,7 +388,7 @@ goodix_write(uint16_t reg, const uint8_t *buf, unsigned len)
+ }
+ 
+ static void
+-goodix_reset(bool int_high)
++goodix_reset(bool int_high, bool hold_rst)
+ {
+ 	/* Stock Huawei goodix_chip_reset/goodix_reset_select_addr/goodix_int_sync:
+ 	 * active pinctrl (gpio input pull-up), reset low 20 ms, INT low 2 ms,
+@@ -374,8 +409,11 @@ goodix_reset(bool int_high)
+ 	st_sleep_ms(2);
+ 	st_gpio(SLA_GPIO_RST, 0, 3, 3, true, true);
+ 	st_sleep_ms(6);
+-	/* Stock releases reset to the active input/pull-up state after 6 ms. */
+-	st_gpio(SLA_GPIO_RST, 0, 3, 3, false, false);
++	/* Stock releases reset to the active input/pull-up state after 6 ms;
++	 * later attempts keep it driven high in case the pad floats low. */
++	if (!hold_rst) {
++		st_gpio(SLA_GPIO_RST, 0, 3, 3, false, false);
++	}
+ 	if (int_high) {
+ 		st_gpio(SLA_GPIO_IRQ, 0, 3, 3, true, true);
+ 	} else {
+@@ -451,11 +489,31 @@ sla_touch_thread(void *arg __unused, wait_result_t result __unused)
+ 	}
+ 
+ 	st_dump_pins("boot");
++	st_pin_selftest();
++	struct {
++		bool int_high;
++		bool hold_rst;
++		unsigned dly;
++		unsigned dly2;
++		unsigned pull;
++		uint8_t addr;
++	} tries[] = {
++		{ false, false, 8, 4, 3, 0x5du },	/* stock-like ~50 kHz */
++		{ false, true, 8, 4, 3, 0x5du },	/* reset held high */
++		{ false, true, 40, 20, 0, 0x5du },	/* ~12 kHz, no pull */
++		{ true, true, 40, 20, 0, 0x14u },	/* INT-high address */
++		{ false, true, 200, 100, 0, 0x5du },	/* ~2.5 kHz */
++		{ true, true, 200, 100, 0, 0x14u },
++	};
+ 	int err = -1;
+-	for (int attempt = 0; attempt < 4; attempt++) {
+-		bool int_high = attempt >= 2;
+-		sla_touch_addr = int_high ? 0x14u : SLA_GDX_ADDR;
+-		goodix_reset(int_high);
++	for (unsigned attempt = 0;
++	    attempt < sizeof(tries) / sizeof(tries[0]); attempt++) {
++		bool int_high = tries[attempt].int_high;
++		i2c_dly_us = tries[attempt].dly;
++		i2c_dly2_us = tries[attempt].dly2;
++		i2c_pull = tries[attempt].pull;
++		sla_touch_addr = tries[attempt].addr;
++		goodix_reset(int_high, tries[attempt].hold_rst);
+ 		if (attempt == 0) {
+ 			st_dump_pins("after-reset");
+ 		}
+@@ -466,8 +524,14 @@ sla_touch_thread(void *arg __unused, wait_result_t result __unused)
+ 			id[i] = 0;
+ 		}
+ 		err = goodix_read(SLA_GDX_REG_ID, id, sizeof(id));
+-		printf("SLA TOUCH: try %d addr %#x int=%d wdt=%d cfg=%d/%#x id=%d\n",
+-		    attempt, sla_touch_addr, int_high ? 1 : 0, e_wdt, e_cv, cv, err);
++		const char *why = i2c_reason == 1 ? "scl" :
++		    i2c_reason == 2 ? "nack" : i2c_reason == 3 ? "sda" :
++		    i2c_reason == 4 ? "bus" : "-";
++		printf("SLA TOUCH: try %u addr %#x int=%d rsthold=%d pull=%u "
++		    "dly=%u/%u wdt=%d cfg=%d/%#x id=%d why=%s\n",
++		    attempt, sla_touch_addr, int_high ? 1 : 0,
++		    tries[attempt].hold_rst ? 1 : 0, i2c_pull,
++		    i2c_dly_us, i2c_dly2_us, e_wdt, e_cv, cv, err, why);
+ 		if (err == 0) {
+ 			break;
+ 		}
