@@ -1,0 +1,258 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/sweet_sla_keys.c		standard
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/topaz_fw.c			standard
+--- a/bsd/dev/sla_mmc.c
++++ b/bsd/dev/sla_mmc.c
+@@ -45,6 +45,9 @@
+ extern uint64_t sweet_log_position(void);
+ extern void sweet_log_ring_read(uint32_t off, void *out, uint32_t size);
+ extern void sweet_sample_start(void);
++#if defined(SLA_GIC_V2)
++extern void sweet_sla_keys_init(void);
++#endif
+ 
+ #define SDCC1_PHYS      0x07824000ul    /* MCI core; the SDHCI registers start at +0x900 */
+ #define GCC_SDCC1_PHYS  0x01842000ul    /* SDCC1 BCR, then the apps RCG at +4 */
+@@ -993,6 +996,9 @@
+ 		}
+ 	}
+ 	sweet_sample_start();
++#if defined(SLA_GIC_V2)
++	sweet_sla_keys_init();
++#endif
+ 	return 0;
+ }
+ 
+--- /dev/null
++++ b/bsd/dev/sweet_sla_keys.c
+@@ -0,0 +1,223 @@
++/*
++ * SLA-L02 (Huawei Y6 Pro 2017, MSM8917 / PM8937) hardware keys.
++ *
++ * From the stock SLA-L22 DTB (board-id 0x1fb0):
++ *   - volume up: TLMM GPIO91, active low, pull-up; linux,code KEY_VOLUMEUP
++ *   - power:     PM8937 PON kpdpwr (SPMI USID 0, peripheral 0x08, PON_RT_STS
++ *                0x0810 bit 0); linux,code KEY_POWER
++ *   - volume dn: PM8937 PON resin (PON_RT_STS bit 1); linux,code KEY_VOLUMEDOWN
++ *
++ * Polled on one kernel thread. SPMI accesses are READ ONLY: observer channel
++ * EXT_REG_READ_LONG; no PMIC configuration, interrupt ack or reset writes.
++ * All work is gated by SLA_GIC_V2 (SLA kernel build).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(SLA_GIC_V2)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sweet_hid_key(int key, int down);
++void sweet_sla_keys_init(void);
++
++/* TLMM: GPIO CFG at 0x1000000 + pin*0x1000, IN_OUT at +4 (lk2nd msm8952). */
++#define SLA_TLMM_PA        0x01000000u
++#define SLA_TLMM_SIZE      0x00100000u
++#define SLA_VOLUP_GPIO     91u
++
++/* MSM8917 SPMI PMIC arbiter V2 (DT qcom,spmi@200f000). */
++#define SLA_SPMI_CORE_PA   0x0200f000u  /* version + APID map */
++#define SLA_SPMI_OBS_PA    0x02c00000u  /* observer channels, stride 0x8000 */
++#define SLA_SPMI_OBS_STRIDE 0x8000u
++#define SLA_SPMI_MAX_PERIPH 256u
++#define SLA_SPMI_OBS_CMD0  0x0000u
++#define SLA_SPMI_OBS_CFG   0x0004u
++#define SLA_SPMI_OBS_STS   0x0008u
++#define SLA_SPMI_OBS_RDATA 0x0018u
++#define SLA_SPMI_OP_READ_LONG 0x01u
++
++#define SLA_PON_SID        0x00u
++#define SLA_PON_PID        0x08u        /* DT reg 0x800 */
++#define SLA_PON_RT_STS     0x10u        /* 0x0810 */
++
++static vm_offset_t sla_tlmm, sla_spmi_core, sla_spmi_obs;
++static unsigned sla_pon_channel = ~0u;
++static bool sla_keys_started;
++static int sla_keys_sleep_chan;
++
++static uint32_t
++sk_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++sk_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++sk_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&sla_keys_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Configure GPIO91 as input, GPIO function, pull-up (CTL 0xc3 like topaz). */
++static void
++sk_gpio91_init(void)
++{
++	uint32_t off = SLA_VOLUP_GPIO * 0x1000u;
++	uint32_t cfg = sk_rd(sla_tlmm, off);
++	cfg &= ~0x3ffu;
++	cfg |= (0u << 2) | 3u | (3u << 6);   /* func gpio, pull-up, drive 8 mA, OE=0 */
++	sk_wr(sla_tlmm, off, cfg);
++}
++
++static int
++sk_gpio91_level(void)
++{
++	return (int)(sk_rd(sla_tlmm, SLA_VOLUP_GPIO * 0x1000u + 4u) & 1u);
++}
++
++/* Find the APID/channel index for (sid, pid) in the V2 arbiter mapping. */
++static unsigned
++sk_spmi_find_channel(unsigned sid, unsigned pid)
++{
++	uint32_t want = ((sid & 0xfu) << 16) | ((pid & 0xffu) << 8);
++	for (unsigned i = 0; i < SLA_SPMI_MAX_PERIPH; i++) {
++		uint32_t map = sk_rd(sla_spmi_core, 0x800u + 4u * i);
++		if (map != 0 && (map & 0x0fff00u) == want) {
++			return i;
++		}
++	}
++	return ~0u;
++}
++
++static int
++sk_spmi_read_pon(uint8_t *out)
++{
++	if (sla_spmi_obs == 0 || sla_pon_channel == ~0u) {
++		return ENXIO;
++	}
++	/* Disable IRQ mode on the observer channel, then issue EXT_REG_READ_LONG. */
++	sk_wr(sla_spmi_obs, SLA_SPMI_OBS_CFG, 0);
++	uint32_t cmd = (SLA_SPMI_OP_READ_LONG << 27) |
++	    ((SLA_PON_RT_STS & 0xffu) << 4);   /* byte count 0 = 1 byte */
++	sk_wr(sla_spmi_obs, SLA_SPMI_OBS_CMD0, cmd);
++	uint32_t st = 0;
++	for (unsigned i = 0; i < 1000; i++) {
++		st = sk_rd(sla_spmi_obs, SLA_SPMI_OBS_STS);
++		if (st != 0) {
++			break;
++		}
++		delay(1);
++	}
++	if (st != 1u) {
++		return EIO;
++	}
++	*out = (uint8_t)(sk_rd(sla_spmi_obs, SLA_SPMI_OBS_RDATA) & 0xffu);
++	return 0;
++}
++
++static void
++sla_keys_thread(void *arg __unused, wait_result_t result __unused)
++{
++	int state[3] = { 0, 0, 0 };
++	unsigned errors = 0;
++	uint8_t pon = 0;
++
++	int pok = (sk_spmi_read_pon(&pon) == 0) ? 1 : 0;
++	int gpio = sk_gpio91_level();
++	printf("SLA KEYS: gpio91=%d pon=%#x/%d arb=%#x channel=%d\n",
++	    gpio, pon, pok, sk_rd(sla_spmi_core, 0),
++	    sla_pon_channel == ~0u ? -1 : (int)sla_pon_channel);
++
++	for (;;) {
++		uint8_t p = 0;
++		int err = sk_spmi_read_pon(&p);
++		int g = sk_gpio91_level();
++		if (err) {
++			if ((errors++ % 250u) == 0) {
++				printf("SLA KEYS: SPMI PON read error %d\n", err);
++			}
++			pok = 0;
++		} else {
++			pon = p;
++			pok = 1;
++			errors = 0;
++		}
++		/*
++		 * PM8937 PON_RT_STS: bit0 KPDPWR_N, bit1 RESIN_N. Same polarity
++		 * convention as topaz sweet_keys.c (bit set = pressed).
++		 */
++		int now[3] = {
++			pok ? (int)(pon & 1u) : state[0],       /* power */
++			!(g & 1u),                              /* vol up, active low */
++			pok ? (int)((pon >> 1) & 1u) : state[2], /* vol down (resin) */
++		};
++		for (int k = 0; k < 3; k++) {
++			if ((k == 1 || pok) && now[k] != state[k]) {
++				state[k] = now[k];
++				printf("SLA KEYS: key=%d down=%d gpio91=%d pon=%#x\n",
++				    k, state[k], g, pon);
++				sweet_hid_key(k, state[k]);
++			}
++		}
++		sk_sleep_ms(20);
++	}
++}
++
++void
++sweet_sla_keys_init(void)
++{
++	int enabled = 1;
++	thread_t thread;
++
++	if (sla_keys_started) {
++		return;
++	}
++	sla_keys_started = true;
++	(void)PE_parse_boot_argn("slakeys", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("SLA KEYS: disabled (slakeys=0)\n");
++		return;
++	}
++	sla_tlmm = ml_io_map(SLA_TLMM_PA, SLA_TLMM_SIZE);
++	sla_spmi_core = ml_io_map(SLA_SPMI_CORE_PA, 0x1000);
++	if (!sla_tlmm || !sla_spmi_core) {
++		printf("SLA KEYS: MMIO mapping failed\n");
++		return;
++	}
++	uint32_t ver = sk_rd(sla_spmi_core, 0);
++	sla_pon_channel = sk_spmi_find_channel(SLA_PON_SID, SLA_PON_PID);
++	if (sla_pon_channel != ~0u) {
++		sla_spmi_obs = ml_io_map(SLA_SPMI_OBS_PA +
++		    (vm_offset_t)sla_pon_channel * SLA_SPMI_OBS_STRIDE, 0x1000);
++	}
++	if (!sla_spmi_obs) {
++		printf("SLA KEYS: SPMI PON channel not found (arb=%#x)\n", ver);
++	}
++	sk_gpio91_init();
++	kern_return_t kr = kernel_thread_start(sla_keys_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SLA KEYS: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET && SLA_GIC_V2 */
