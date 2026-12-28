@@ -1,0 +1,59 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -2,12 +2,13 @@
+  * SWEET: HID event services for the iOS userland (backboardd's HID event
+  * system).
+  *
+- * backboardd watches for IOService objects with HIDServiceSupport = true,
+- * opens them with IOServiceOpen type 'esuc' (IOHIDEventServiceUserClient,
+- * compiled here from IOHIDFamily-1915.140.3, the version the iOS 16.7
+- * userland ships) and reads serialized IOHIDEvents from the user client's
+- * shared queue. This file has the minimal IOHIDEventService base class and
+- * two services:
++ * backboardd watches for IOService objects with HIDServiceSupport = true.
++ * In the iOS 12.4.1 userland it loads the IOHIDLib.plugin HID service plugin
++ * for each one (IOCFPlugInTypes); that plugin opens the kernel user client
++ * with IOServiceOpen type 'HIDD'.  The iOS 16.7 userland opens type 'esuc'
++ * (IOHIDEventServiceUserClient, compiled here from IOHIDFamily-1915.140.3).
++ * Both read serialized IOHIDEvents from the user client's shared queue.
++ * This file has the minimal IOHIDEventService base class and two services:
+  *
+  *   SweetHIDButtons  consumer-control keys (power, volume, home)
+  *   SweetHIDTouch    the built-in touch screen (digitizer collections)
+@@ -96,6 +97,27 @@
+ 	/* What IOHIDFamily's "IOHIDEventServiceUserClient" personality merges in. */
+ 	setProperty("HIDServiceSupport", kOSBooleanTrue);
+ 	setProperty("IOUserClientClass", "IOHIDEventServiceUserClient");
++
++	/*
++	 * SWEET SLA (iOS 12.4.1): IOKitUser's IOHIDEventSystem does not open
++	 * HIDServiceSupport services itself; it creates an IOCFPlugIn via
++	 * IOCreatePlugInInterfaceForService(kIOHIDServicePlugInType), which
++	 * reads IOCFPlugInTypes from this registry entry and loads IOHIDLib.plugin.
++	 * Without this property __IOHIDServiceCreate() fails and backboardd
++	 * never opens the service.
++	 */
++	{
++		OSDictionary *plugInTypes = OSDictionary::withCapacity(1);
++		OSString *hidLib = OSString::withCString(
++		    "/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
++		if (plugInTypes && hidLib) {
++			plugInTypes->setObject(
++			    "0516B563-B15B-11DA-96EB-0014519758EF", hidLib);
++			setProperty("IOCFPlugInTypes", plugInTypes);
++		}
++		OSSafeReleaseNULL(hidLib);
++		OSSafeReleaseNULL(plugInTypes);
++	}
+ 	return true;
+ }
+ 
+@@ -295,7 +317,7 @@
+ {
+ 	IOUserClient *client;
+ 
+-	if (type != kIOHIDEventServiceUserClientType) {
++	if (type != kIOHIDEventServiceUserClientType && type != 0x48494444U /* 'HIDD' */) {
+ 		IOLog("SWEET HID: %s user client type 0x%x unsupported\n", getName(), (unsigned)type);
+ 		return super::newUserClient(owningTask, securityID, type, properties, handler);
+ 	}
