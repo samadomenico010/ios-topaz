@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_PHYS	0x90000000UL	/* SLA splash_region (continuous splash) */
+#define FB_PHYS	0x90001000UL	/* SLA ABL MDP SSPP source (splash_region + 0x1000) */
 
 struct mmu_info {
 	uint64_t img_lo, img_hi, ttbr;

@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_BASE		0x90000000UL	/* SLA: reserved-memory splash_region, 20 MiB */
+#define FB_BASE		0x90001000UL	/* SLA: ABL MDP SSPP source (splash_region + 0x1000) */
 #define FB_W		720
 #define FB_H		1280
 /* The continuous-splash buffer is 24bpp packed RGB888 (DT: mdss-dsi-bpp=0x18),
