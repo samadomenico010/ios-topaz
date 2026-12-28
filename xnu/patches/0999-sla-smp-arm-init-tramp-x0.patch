@@ -1,0 +1,35 @@
+From: sla-bringup <noreply@localhost>
+Subject: [PATCH] sla: preserve cpu_data x0 across stage-3 marker on secondary CPUs
+
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -1131,19 +1131,24 @@
+ 
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+-	/* Stage 3 marker (SLA 720x1280x3). */
+-	MOV64	x0, (0x90000000 + 1088 * 2160 + 320)
++	/*
++	 * Stage 3 marker (SLA 720x1280x3). Preserve x0: it is the KVA of this
++	 * CPU's cpu_data returned by phystokv() and the argument arm_init_cpu()
++	 * expects.  Secondary CPUs return through this trampoline, so clobbering
++	 * x0 made arm_init_cpu() treat the framebuffer as cpu_data.
++	 */
++	MOV64	x6, (0x90000000 + 1088 * 2160 + 320)
+ 	mov		w1, #0x00ff00ff
+ 	mov		x2, #32
+ 	mov		x4, #2160
+ Lslastage3_row:
+ 	mov		x3, #64
+-	mov		x5, x0
++	mov		x7, x6
+ Lslastage3_pixel:
+-	str		w1, [x5], #4
++	str		w1, [x7], #4
+ 	subs	x3, x3, #1
+ 	b.ne	Lslastage3_pixel
+-	add		x0, x0, x4
++	add		x6, x6, x4
+ 	subs	x2, x2, #1
+ 	b.ne	Lslastage3_row
+ 	dsb		sy
