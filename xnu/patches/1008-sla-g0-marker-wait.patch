@@ -1,0 +1,32 @@
+From: topaz
+Subject: [PATCH] sla: let G0 marker arrive after the CACHE_FLUSH_TS fence
+
+One 1007 boot failed G0 with ts=0xc0ffee02 (fence seen) but marker=0, so
+topaz_adreno_thread set failed and never published RedwoodGPU; the UI fell back
+to copying every frame (~1 fps slideshow). CP_MEM_WRITE and CACHE_FLUSH_TS write
+the same cache line, so allow up to 10 ms after the fence for the marker to
+become visible instead of refusing to start the GPU on a transient ordering race.
+
+---
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index d35f427..842678d 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -1657,6 +1657,17 @@ sla_g0_test(void)
+ 		}
+ 		IODelay(500);
+ 	}
++	/*
++	 * CP_MEM_WRITE and CACHE_FLUSH_TS target the same cache line; the fence
++	 * write was occasionally visible first (marker read 0 one boot), refusing
++	 * to start the GPU. Give the marker write a few ms to arrive after the fence.
++	 */
++	for (int i = 0; ts == fence && got != marker && i < 100; i++) {
++		IODelay(100);
++		sweet_dcache_flush((vm_offset_t)mem.va, 64);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		got = *(volatile uint32_t *)(mem.va + 8);
++	}
+ 	status = gpu_rd(0x30);
+ 	if (got != marker || ts != fence) {
+ 		IOLog("TopazGPU: SLA G0 FAIL: marker %08x (want %08x) ts %08x (want %08x) RBBM_STATUS %08x CP_ME_STATUS %08x CP_HW_FAULT %08x CP_PROTECT_STATUS %08x CP_IB1_BASE %08x IB1_BUFSZ %08x\n",
