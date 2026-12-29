@@ -1,0 +1,117 @@
+From: topaz
+Subject: [PATCH] sla: map 16 MB pool chunks in kernel_map, not the 8 MB io_submap
+
+Patch 1004 used ml_io_map_wcomb(pa, 16 MB) for each pool chunk. The ARM io_map
+submap is only IO_MAP_SIZE (8 MB), so the first 16 MB kmem_alloc with KMA_NOFAIL
+hung inside RedwoodGPUStart while holding sla_pool_lock; no pool line printed,
+the worker thread stalled before the Adreno-ready log, and all pool allocations
+(backboardd surfaces/Mesa buffers) blocked, causing the boot loop.
+
+Map each chunk through an IOMemoryDescriptor physical range + map(
+kIOMapWriteCombineCache) in kernel_map (as patch 1002 did), after flushing the
+cached IOBMD allocation zero lines. Keep subrange descriptors for user mappings
+and the cached-alias present path. Return the chunk's cached alias from
+SweetSurface::kernelAddress() for SLA gpuPool surfaces instead of creating a
+per-surface 4 MB ml_io_map_wcomb mapping (which would also exhaust io_submap);
+present() flushes/invalidates that alias before CPU reads.
+
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 97f5a3d..43f8f13 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -381,12 +381,6 @@ SweetSurface::free()
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
+ 	OSSafeReleaseNULL(values);
+-#if defined(SLA_GIC_V2)
+-	if (wcMap != 0) {
+-		ml_io_unmap(wcMap, round_page((vm_size_t)poolSize));
+-		wcMap = 0;
+-	}
+-#endif
+ 	if (gpuPool && memory != NULL) {
+ 		OSSafeReleaseNULL(memory);
+ 		topaz_gpu_pool_free(scanoutPhys, poolSize);
+@@ -409,12 +403,12 @@ SweetSurface::kernelAddress()
+ {
+ #if defined(SLA_GIC_V2)
+ 	if (gpuPool && scanoutPhys != 0) {
+-		IOLockLock(sweet_surface_lock);
+-		if (wcMap == 0 && poolSize != 0) {
+-			wcMap = ml_io_map_wcomb((vm_offset_t)scanoutPhys, round_page((vm_size_t)poolSize));
+-		}
+-		IOLockUnlock(sweet_surface_lock);
+-		return wcMap;
++		/*
++		 * Cached chunk alias; present() invalidates it before reading. Per-surface
++		 * ml_io_map_wcomb() would exhaust the 8 MB io_submap (and is not needed:
++		 * GPU pool CPU accesses are reads in present(), already cache-flushed).
++		 */
++		return (uintptr_t)topaz_gpu_pool_cached_va(scanoutPhys, poolSize != 0 ? poolSize : allocSize);
+ 	}
+ #endif
+ 	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 3eafe0d..2f3d0d9 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -39,7 +39,6 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+-	uintptr_t                 wcMap;        /* SLA GPU pool: kernel WCOMB mapping of scanoutPhys */
+ 	uint64_t                  scanoutPhys;  /* topaz: physically contiguous scanout slot, or 0 */
+ 	int                       scanoutSlot;  /* pool slot, -1 when not from the pool */
+ 	OSDictionary             *values;       /* IOSurfaceSetValue & co. */
+@@ -50,7 +49,7 @@ public:
+ 	uint64_t                  poolSize;     /* bytes taken from the GPU pool (allocSize and a guard) */
+ 	uint32_t                  drawn;        /* topaz GPU: last submission naming this surface (RedwoodGPU.cpp) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { wcMap = 0; scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 90df247..5346b8b 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -437,23 +437,30 @@ sla_pool_fill_locked(unsigned target)
+ 		}
+ 		/*
+ 		 * The IOBMD was zeroed through the kernel direct map when allocated.
+-		 * Clean+invalidate those cache lines, then access the chunk only through
+-		 * a genuine WCOMB kernel alias: mapping an IOSubMemoryDescriptor into
+-		 * kernel_task returns the cached range, which left Mesa's command
+-		 * buffers invisible to the GPU and hung CP after submission 1.
++		 * Clean+invalidate those cache lines, then access the chunk through a
++		 * WCOMB physical mapping in kernel_map. Do NOT use ml_io_map_wcomb()
++		 * for a 16 MB chunk: io_submap is only 8 MB and kmem_alloc KMA_NOFAIL
++		 * hung here, holding sla_pool_lock and wedging the boot. Mapping an
++		 * IOSubMemoryDescriptor into kernel_task also returned the cached
++		 * buffer (CP read stale command buffers and stopped after submission 1).
+ 		 */
+ 		sweet_dcache_flush((vm_offset_t)md->getBytesNoCopy(), SLA_POOL_CHUNK_SIZE);
+-		vm_offset_t wc = ml_io_map_wcomb((vm_offset_t)pa, SLA_POOL_CHUNK_SIZE);
+-		if (wc == 0) {
++		IOMemoryDescriptor *pdesc = IOMemoryDescriptor::withAddressRange(pa, SLA_POOL_CHUNK_SIZE,
++		    kIODirectionInOut | (kIOWriteCombineCache << kIOMemoryBufferCacheShift), TASK_NULL);
++		IOMemoryMap *map = pdesc != NULL ? pdesc->map(kIOMapWriteCombineCache) : NULL;
++		if (map == NULL) {
++			OSSafeReleaseNULL(pdesc);
+ 			md->release();
+ 			break;
+ 		}
+ 		struct sla_pool_chunk *c = &sla_chunks[sla_chunks_used++];
+ 		c->md = md;
++		c->pdesc = pdesc;
++		c->map = map;
+ 		c->base = pa;
+ 		c->pa = pa + ajust;
+ 		c->size = use;
+-		c->va = (uint8_t *)wc + ajust;
++		c->va = (uint8_t *)map->getVirtualAddress() + ajust;
+ 		sla_range_free(c->pa, c->size);
+ 	}
+ 	if (sla_chunks_used != before) {
