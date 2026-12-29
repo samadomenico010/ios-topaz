@@ -1,0 +1,27 @@
+From: topaz
+Subject: [PATCH] sla: mark pool chunk IOBMD write-combined for subrange mappings
+
+The pool chunk IOBMD was allocated with default cache attributes. Its
+IOSubMemoryDescriptor subranges therefore created default cached user entries;
+memoryReferenceMapNew's attempt to change them to kIOMapWriteCombineCache did not
+make Mesa's command buffers visible to the GPU (CP stopped after submission 1
+with CP_ME_STATUS 0x40, same as 1003). Allocate the chunk IOBMD with
+kIOMapWriteCombineCache so its memory entries themselves have MAP_MEM_WCOMB; the
+subrange descriptors then map write-combined without physical descriptors or
+managed-page backtraces. Kernel pool access still uses the physical WCOMB map;
+present() still flushes/invalidates the cached alias before reading.
+
+---
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 5346b8b..d35f427 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -417,7 +417,7 @@ sla_pool_fill_locked(unsigned target)
+ 	}
+ 	while (sla_chunks_used < target) {
+ 		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+ 		    SLA_POOL_CHUNK_SIZE, 0x00000000fffff000ull);
+ 		if (md == NULL) {
+ 			break;
