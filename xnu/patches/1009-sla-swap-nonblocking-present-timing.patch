@@ -1,0 +1,222 @@
+From: topaz
+Subject: [PATCH] sla: nonblocking SwapEnd, cached present path, timing
+
+Patch 1004's diff omitted its SweetFramebuffer.cpp changes (cached GPU surface
+alias, cached panel mapping, non-volatile packed flushPanel + panel dcache clean),
+so 1009 must carry them too.
+
+SWEET FPS on 1008 showed only 4-9 swaps/s despite present taking ~40 ms.
+swap() waited up to 200 ms on the 2-slot presenter queue; stop blocking
+CoreAnimation: keep one pending frame, drop/overwrite it when the presenter is
+behind, and let the presenter dequeue before showDirect. On SLA release the
+frame hold right after present copied it to the panel. Skip the unused 3.7 MB
+fFlip dcache clean on SLA. Present now reads the GPU surface through the cached
+chunk alias after invalidation and packs into a cached panel mapping cleaned
+before the MDP scans it. SWEET FPS reports gpu-fence wait, flip time, queuedrops.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e560a8c..1be8e83 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -96,7 +96,11 @@ static void sweet_cons_show(void);
+ class OSDictionary;
+ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#if defined(SLA_GIC_V2)
++extern "C" void *topaz_gpu_pool_cached_va(uint64_t pa, uint64_t size);
++#endif
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -348,7 +352,12 @@ AppleCLCD::start(IOService *provider)
+ 	if (fPhys != 0 && (video.v_depth == 24 || fRowBytes < fWidth * 4) && fRowBytes >= fWidth * 3) {
+ 		IOMemoryDescriptor *pm = IOMemoryDescriptor::withPhysicalAddress(fPhys,
+ 		    round_page((uint64_t)fRowBytes * fHeight), kIODirectionInOut);
+-		fPanelMap = pm != NULL ? pm->map(kIOMapWriteCombineCache) : NULL;
++		/*
++		 * Kernel writes go through a cached mapping and are cleaned before the
++		 * MDP scans them. A WCOMB mapping made flushPanel() write 2.7 MB
++		 * uncached per frame (~100 ms).
++		 */
++		fPanelMap = pm != NULL ? pm->map(kIOMapDefaultCache) : NULL;
+ 		OSSafeReleaseNULL(pm);
+ 		fPanel = fPanelMap != NULL ? (uintptr_t)fPanelMap->getVirtualAddress() : 0;
+ 		fPanelRowBytes = fRowBytes;
+@@ -864,6 +873,8 @@ static uint64_t sweet_fb_swap_count;
+  * two, and how many came more than 20 ms after the one before (a vsync missed).
+  */
+ static uint64_t sweet_fps_wait_ns, sweet_fps_after_ns;  /* this second: latch waits, tick-to-swap */
++static uint64_t sweet_fps_gpu_ns, sweet_fps_flip_ns;
++static uint32_t sweet_q_drops;
+ 
+ static void
+ sweet_fps_count(void)
+@@ -901,9 +912,13 @@ sweet_fps_count(void)
+ 	absolutetime_to_nanoseconds(now - window, &ns);
+ 	if (ns >= 1000000000ull) {
+ 		IOLog("SWEET FPS: %u frames in %llu ms, longest gap %llu ms, %u late; a frame: %llu us in present + latch, "
+-		    "came %llu us after the tick\n", frames, ns / 1000000, gap_max / 1000000, late,
+-		    frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0);
++		    "came %llu us after the tick; gpu %llu us, flip %llu us, %u queuedrops\n", frames, ns / 1000000, gap_max / 1000000,
++		    late, frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0,
++		    frames ? sweet_fps_gpu_ns / 1000 / frames : 0, frames ? sweet_fps_flip_ns / 1000 / frames : 0,
++		    sweet_q_drops);
+ 		sweet_fps_wait_ns = sweet_fps_after_ns = 0;
++		sweet_fps_gpu_ns = sweet_fps_flip_ns = 0;
++		sweet_q_drops = 0;
+ 		window = now;
+ 		frames = late = 0;
+ 		gap_max = 0;
+@@ -932,15 +947,20 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 * to 20 frames a second.
+ 	 */
+ 	if (directEligible(rec, held) && fQLock != NULL) {
+-		AbsoluteTime deadline;
+-		clock_interval_to_deadline(200, kMillisecondScale, &deadline);
++		/*
++		 * Never block SwapEnd on the presenter: waiting here (even with the
++		 * 200 ms deadline) made CoreAnimation issue only ~5 swaps/s. Keep one
++		 * pending frame; if the presenter is behind, drop the pending one and
++		 * show the newest.
++		 */
++		SweetSurface *drop[4] = {};
+ 		IOLockLock(fQLock);
+-		while (fQWaiting >= 2) {
+-			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fQWaiting >= 2) {
+-				IOLockUnlock(fQLock);
+-				sweet_hold_set(held, false);    /* (the presenter is stuck: this frame is lost) */
+-				return;
+-			}
++		if (fQWaiting >= 1) {
++			memcpy(drop, fQHeld[fQFirst], sizeof(drop));
++			bzero(fQHeld[fQFirst], sizeof(fQHeld[fQFirst]));
++			fQFirst = (fQFirst + 1) % 2;
++			fQWaiting--;
++			sweet_q_drops++;
+ 		}
+ 		unsigned slot = (fQFirst + fQWaiting) % 2;
+ 		memcpy(fQRec[slot], rec, SWEET_FB_SWAP_REC_SIZE);
+@@ -948,6 +968,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		fQWaiting++;
+ 		IOLockWakeup(fQLock, fQRec, true);
+ 		IOLockUnlock(fQLock);
++		sweet_hold_set(drop, false);
+ 		return;
+ 	}
+ 	if (directEligible(rec, held)) {
+@@ -989,17 +1010,16 @@ AppleCLCD::presenter(void)
+ 		}
+ 		memcpy(rec, fQRec[fQFirst], sizeof(rec));
+ 		memcpy(held, fQHeld[fQFirst], sizeof(held));
++		bzero(fQHeld[fQFirst], sizeof(fQHeld[fQFirst]));
++		fQFirst = (fQFirst + 1) % 2;
++		fQWaiting--;
++		IOLockWakeup(fQLock, &fQWaiting, false);
+ 		IOLockUnlock(fQLock);
+ 		if (directEligible(rec, held)) {
+ 			showDirect(rec, held);
+ 		} else {
+ 			showPending(rec, held);
+ 		}
+-		IOLockLock(fQLock);
+-		fQFirst = (fQFirst + 1) % 2;
+-		fQWaiting--;
+-		IOLockWakeup(fQLock, &fQWaiting, false);
+-		IOLockUnlock(fQLock);
+ 	}
+ }
+ 
+@@ -1026,11 +1046,19 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+ 		IOLockLock(fLock);
+ 		memcpy(shown, fShowHold, sizeof(shown));
+ 		memcpy(retired, fRetireHold, sizeof(retired));
++#if defined(SLA_GIC_V2)
++		/* SLA has no MDP scanout of the surface: present() has already copied it to the panel */
++		bzero(fShowHold, sizeof(fShowHold));
++#else
+ 		memcpy(fShowHold, held, sizeof(held));
++#endif
+ 		bzero(fRetireHold, sizeof(fRetireHold));
+ 		IOLockUnlock(fLock);
+ 		sweet_hold_set(shown, false);
+ 		sweet_hold_set(retired, false);
++#if defined(SLA_GIC_V2)
++		sweet_hold_set(held, false);
++#endif
+ 		if ((++sweet_fb_swap_count % 1000) == 0) {
+ 			IOLog("SWEET FB: %llu swaps (direct)\n", sweet_fb_swap_count);
+ 		}
+@@ -1333,7 +1361,10 @@ void
+ AppleCLCD::flipBack(void)
+ {
+ 	uint32_t idx = fFlipIdx ^ 1;
++#if !defined(SLA_GIC_V2)
++	/* SLA's MDP never scans fFlip: flushPanel copies it into the splash buffer */
+ 	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
++#endif
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
+ #if defined(SLA_GIC_V2)
+ 	if (fPanelBpp == 3) {
+@@ -1353,7 +1384,7 @@ AppleCLCD::flushPanel(const uint8_t *src)
+ 	}
+ 	for (uint32_t y = 0; y < fHeight; y++) {
+ 		const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * fRowBytes);
+-		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++		uint32_t *d = (uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+ 		uint32_t x = 0;
+ 		for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
+ 			uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
+@@ -1362,13 +1393,14 @@ AppleCLCD::flushPanel(const uint8_t *src)
+ 			d[1] = p1 >> 8 | p2 << 16;
+ 			d[2] = p2 >> 16 | p3 << 8;
+ 		}
+-		volatile uint8_t *db = (volatile uint8_t *)d;
++		uint8_t *db = (uint8_t *)d;
+ 		for (; x < fWidth; x++, s++) {
+ 			*db++ = (uint8_t)*s;
+ 			*db++ = (uint8_t)(*s >> 8);
+ 			*db++ = (uint8_t)(*s >> 16);
+ 		}
+ 	}
++	sweet_dcache_clean(fPanel, (unsigned)((uint64_t)fPanelRowBytes * fHeight));
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ #endif
+@@ -1552,8 +1584,22 @@ AppleCLCD::present(const uint8_t *rec)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++		uint64_t gpu_before = mach_absolute_time();
+ 		(void)topaz_surface_drawn(s, 100);
++		uint64_t gpu_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - gpu_before, &gpu_ns);
++		sweet_fps_gpu_ns += gpu_ns;
+ 		uintptr_t src = s->kernelAddress();
++#if defined(SLA_GIC_V2)
++		if (s->gpuPool) {
++			void *cached = topaz_gpu_pool_cached_va(s->scanoutPhys, s->allocSize);
++			if (cached != NULL) {
++				/* GPU wrote via its WCOMB alias: invalidate CPU cache before reading */
++				sweet_dcache_flush((vm_offset_t)cached, (unsigned)round_page((vm_size_t)s->poolSize));
++				src = (uintptr_t)cached;
++			}
++		}
++#endif
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+ 			w = (int32_t)s->width;
+@@ -1606,7 +1652,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ 	if (fFlip[0] != NULL) {
++		uint64_t flip_before = mach_absolute_time();
+ 		flipBack();
++		uint64_t flip_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - flip_before, &flip_ns);
++		sweet_fps_flip_ns += flip_ns;
+ 	}
+ #if defined(SLA_GIC_V2)
+ 	else if (fPanelBpp == 3) {
