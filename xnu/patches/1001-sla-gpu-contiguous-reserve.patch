@@ -1,0 +1,389 @@
+From: topaz
+Subject: [PATCH] sla: contiguous pools for 720x1280 surfaces and 4 MB Mesa buffers
+
+SLA misused the topaz screen reserve: it allocated 10 x 12 MB contiguous buffers
+on the first surface, but its width>=1000 && height>=2000 condition never matched
+the 720x1280 screen, so 120 MB was wasted and later 4 MB contiguous allocations
+failed for both IOSurfaces and Mesa textures. Add SLA-specific 4 MiB / 12 MiB
+pools for surface sharing, and a small early-reserved 4 MiB pool for gemNew().
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index a4e5569..6ff1dc6 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -184,6 +184,85 @@ static IOLock * gGPULock;                       /* around everything that is the
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+ 
++#if defined(SLA_GIC_V2)
++/*
++ * SLA: Mesa's 720x1280 RGBA textures are 4 MiB buffers; once low RAM fragments,
++ * inTaskWithPhysicalMask fails for them (the old fallback pool is disabled on SLA)
++ * and half the window server's textures fail to allocate. Keep a small pool of
++ * physically contiguous 4 MiB buffers taken early and reuse them.
++ */
++#define SLA_GPU_BUF_SIZE        (4u << 20)
++#define SLA_GPU_BUF_COUNT       8
++static IOBufferMemoryDescriptor *sla_gpu_buf_free[SLA_GPU_BUF_COUNT];
++static IOBufferMemoryDescriptor *sla_gpu_buf_wait[2 * SLA_GPU_BUF_COUNT];
++
++static void
++sla_gpu_buf_fill(void)
++{
++	unsigned n = 0;
++
++	for (; n < SLA_GPU_BUF_COUNT; n++) {
++		IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++		    SLA_GPU_BUF_SIZE, 0x00000000fffff000ull);
++		if (mem == NULL) {
++			break;
++		}
++		IOLockLock(gGPULock);
++		sla_gpu_buf_free[n] = mem;
++		IOLockUnlock(gGPULock);
++	}
++	IOLog("RedwoodGPU: %u x %u MB contiguous GPU buffers set aside for Mesa\n", n, SLA_GPU_BUF_SIZE >> 20);
++}
++
++/* With gGPULock held; ownership of one reference moves in or out. */
++static IOBufferMemoryDescriptor *
++sla_gpu_buf_take_locked(void)
++{
++	IOBufferMemoryDescriptor *mem = NULL;
++
++	for (unsigned i = 0; i < SLA_GPU_BUF_COUNT && mem == NULL; i++) {
++		if (sla_gpu_buf_free[i] != NULL) {
++			mem = sla_gpu_buf_free[i];
++			sla_gpu_buf_free[i] = NULL;
++		}
++	}
++	for (unsigned i = 0; i < 2 * SLA_GPU_BUF_COUNT && mem == NULL; i++) {
++		if (sla_gpu_buf_wait[i] != NULL && sla_gpu_buf_wait[i]->getRetainCount() == 1) {
++			mem = sla_gpu_buf_wait[i];
++			sla_gpu_buf_wait[i] = NULL;
++		}
++	}
++	return mem;
++}
++
++static bool
++sla_gpu_buf_give_locked(IOMemoryDescriptor *md)
++{
++	IOBufferMemoryDescriptor *mem = OSDynamicCast(IOBufferMemoryDescriptor, md);
++	bool kept = false;
++
++	if (mem == NULL || mem->getCapacity() != SLA_GPU_BUF_SIZE) {
++		return false;
++	}
++	if (mem->getRetainCount() == 1) {
++		for (unsigned i = 0; i < SLA_GPU_BUF_COUNT && !kept; i++) {
++			if (sla_gpu_buf_free[i] == NULL) {
++				sla_gpu_buf_free[i] = mem;
++				kept = true;
++			}
++		}
++	}
++	for (unsigned i = 0; i < 2 * SLA_GPU_BUF_COUNT && !kept; i++) {
++		if (sla_gpu_buf_wait[i] == NULL) {
++			sla_gpu_buf_wait[i] = mem;
++			kept = true;
++		}
++	}
++	return kept;
++}
++#endif
++
+ /* What the last seconds' submissions were and cost here, for the log. */
+ static struct {
+ 	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
+@@ -339,6 +418,12 @@ RedwoodGPUStart(void)
+ 	if (!gpu->start(provider)) {
+ 		gpu->detach(provider);
+ 		IOLog("RedwoodGPU: the service did not start\n");
++	} else {
++#if defined(SLA_GIC_V2)
++		if (gGPULock != NULL) {
++			sla_gpu_buf_fill();
++		}
++#endif
+ 	}
+ 	gpu->release();
+ }
+@@ -520,7 +605,14 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 			}
+ 		}
+ 		if (b->memory != NULL) {
+-			b->memory->release();
++#if defined(SLA_GIC_V2)
++			if (b->surface == NULL && redwood_gpu_identity() && sla_gpu_buf_give_locked(b->memory)) {
++				b->memory = NULL;
++			}
++#endif
++			if (b->memory != NULL) {
++				b->memory->release();
++			}
+ 		}
+ 		if (b->surface != NULL) {
+ 			b->surface->release();
+@@ -553,7 +645,14 @@ RedwoodGPUUserClient::reap(void)
+ 			}
+ 		}
+ 		if (left->memory != NULL) {
+-			left->memory->release();
++#if defined(SLA_GIC_V2)
++			if (left->surface == NULL && redwood_gpu_identity() && sla_gpu_buf_give_locked(left->memory)) {
++				left->memory = NULL;
++			}
++#endif
++			if (left->memory != NULL) {
++				left->memory->release();
++			}
+ 		}
+ 		if (left->surface != NULL) {
+ 			left->surface->release();
+@@ -686,7 +785,12 @@ RedwoodGPUUserClient::dropKept(struct gpu_kept * k)
+ 		redwood_gpu_unmap(k->address, k->size);
+ 		redwood_gpu_address_free(k->address, k->size);
+ 	}
+-	k->memory->release();
++#if defined(SLA_GIC_V2)
++	if (redwood_gpu_identity() && sla_gpu_buf_give_locked(k->memory)) {
++		/* (the pool keeps it now) */
++	} else
++#endif
++		k->memory->release();
+ 	k->memory = NULL;
+ 	fKeptBytes -= k->size;
+ }
+@@ -802,6 +906,27 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			return kIOReturnSuccess;
+ 		}
+ 		/* else: from the GPU's pool below 4 GiB (contiguous, write-combined) */
++#if defined(SLA_GIC_V2)
++		if (size == SLA_GPU_BUF_SIZE) {
++			IOLockLock(gGPULock);
++			IOBufferMemoryDescriptor * pooled = sla_gpu_buf_take_locked();
++
++			if (pooled != NULL) {
++				b = newBuffer(pooled, 0, size, request->flags, &request->handle);
++				if (b != NULL) {
++					b->memory = pooled;
++					b->kernel = (uint8_t *) pooled->getBytesNoCopy();
++					gGPUStat.made++;
++				} else if (!sla_gpu_buf_give_locked(pooled)) {
++					pooled->release();
++				}
++			}
++			IOLockUnlock(gGPULock);
++			if (b != NULL) {
++				return kIOReturnSuccess;
++			}
++		}
++#endif
+ 		void * va = NULL;
+ 		uint64_t pa = topaz_gpu_pool_alloc(size, &va);
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index a0f1f00..66d9325 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -175,11 +175,30 @@ sweet_scanout_eligible(const SweetSurface *s)
+  * A buffer goes back when its surface is freed and nobody else holds the memory. (A first try,
+  * before the guard rows, let the GPU's last tiles run into the next buffer: artifacts, a reboot.)
+  */
++#if defined(SLA_GIC_V2)
++/*
++ * SLA (720x1280, 2 GB): a 4 MiB slot holds a 720x1280 BGRA surface plus its 64 guard rows
++ * (3,932,160 + 196,608 = 4,128,768 B); a 12 MiB slot holds a larger shown surface such as
++ * 1536x1536 (9,830,400 B with guard rows). The old 10 x 12 MiB reserve was allocated on SLA
++ * but its width>=1000 && height>=2000 condition never matched 720x1280, so it was 120 MB
++ * dead weight that fragmented contiguous RAM and starved every later surface allocation.
++ */
++#define SWEET_RES_SIZE          (4u << 20)
++#define SWEET_RES_COUNT         20
++#define SWEET_RES_BIG_SIZE      (12u << 20)
++#define SWEET_RES_BIG_COUNT     2
++static IOBufferMemoryDescriptor *sweet_res_free[SWEET_RES_COUNT];  /* sweet_surface_lock */
++/* freed while something still held the memory (a mapping, the GPU): ours again once it lets go */
++static IOBufferMemoryDescriptor *sweet_res_wait[2 * SWEET_RES_COUNT];
++static IOBufferMemoryDescriptor *sweet_res_big_free[SWEET_RES_BIG_COUNT];
++static IOBufferMemoryDescriptor *sweet_res_big_wait[2 * SWEET_RES_BIG_COUNT];
++#else
+ #define SWEET_RES_SIZE  (12u << 20)
+ #define SWEET_RES_COUNT 10
+ static IOBufferMemoryDescriptor *sweet_res_free[SWEET_RES_COUNT];  /* sweet_surface_lock */
+ /* freed while something still held the memory (a mapping, the GPU): ours again once it lets go */
+ static IOBufferMemoryDescriptor *sweet_res_wait[2 * SWEET_RES_COUNT];
++#endif
+ 
+ static void
+ sweet_res_fill(void)
+@@ -187,6 +206,10 @@ sweet_res_fill(void)
+ 	static bool filled;
+ 	IOBufferMemoryDescriptor *mem[SWEET_RES_COUNT];
+ 	unsigned n = 0;
++#if defined(SLA_GIC_V2)
++	IOBufferMemoryDescriptor *big[SWEET_RES_BIG_COUNT];
++	unsigned nb = 0;
++#endif
+ 
+ 	if (filled) {
+ 		return;
+@@ -200,60 +223,92 @@ sweet_res_fill(void)
+ 			break;
+ 		}
+ 	}
++#if defined(SLA_GIC_V2)
++	for (; nb < SWEET_RES_BIG_COUNT; nb++) {
++		big[nb] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, SWEET_RES_BIG_SIZE,
++		    0x0000000FFFFFC000ull);
++		if (big[nb] == NULL) {
++			break;
++		}
++	}
++#endif
+ 	IOLockLock(sweet_surface_lock);
+ 	for (unsigned i = 0; i < n; i++) {
+ 		sweet_res_free[i] = mem[i];
+ 	}
++#if defined(SLA_GIC_V2)
++	for (unsigned i = 0; i < nb; i++) {
++		sweet_res_big_free[i] = big[i];
++	}
++#endif
+ 	IOLockUnlock(sweet_surface_lock);
++#if defined(SLA_GIC_V2)
++	IOLog("SWEET SURF: %u x %u KB + %u x %u MB contiguous buffers set aside for SLA surfaces\n", n,
++	    SWEET_RES_SIZE >> 10, nb, SWEET_RES_BIG_SIZE >> 20);
++#else
+ 	IOLog("SWEET SURF: %u contiguous buffers of %u MB set aside for screen-sized surfaces\n", n, SWEET_RES_SIZE >> 20);
++#endif
+ }
+ 
+ static IOBufferMemoryDescriptor *
+-sweet_res_take(uint64_t size)
++sweet_res_take_list(IOBufferMemoryDescriptor **free_list, unsigned count, IOBufferMemoryDescriptor **wait_list)
+ {
+ 	IOBufferMemoryDescriptor *mem = NULL;
+ 
+-	if (size > SWEET_RES_SIZE) {
+-		return NULL;
+-	}
+ 	IOLockLock(sweet_surface_lock);
+-	for (unsigned i = 0; i < SWEET_RES_COUNT && mem == NULL; i++) {
+-		if (sweet_res_free[i] != NULL) {
+-			mem = sweet_res_free[i];
+-			sweet_res_free[i] = NULL;
++	for (unsigned i = 0; i < count && mem == NULL; i++) {
++		if (free_list[i] != NULL) {
++			mem = free_list[i];
++			free_list[i] = NULL;
+ 		}
+ 	}
+-	for (unsigned i = 0; i < 2 * SWEET_RES_COUNT && mem == NULL; i++) {
+-		if (sweet_res_wait[i] != NULL && sweet_res_wait[i]->getRetainCount() == 1) {
+-			mem = sweet_res_wait[i];
+-			sweet_res_wait[i] = NULL;
++	for (unsigned i = 0; i < 2 * count && mem == NULL; i++) {
++		if (wait_list[i] != NULL && wait_list[i]->getRetainCount() == 1) {
++			mem = wait_list[i];
++			wait_list[i] = NULL;
+ 		}
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return mem;
+ }
+ 
++static IOBufferMemoryDescriptor *
++sweet_res_take(uint64_t size)
++{
++#if defined(SLA_GIC_V2)
++	if (size > SWEET_RES_SIZE && size <= SWEET_RES_BIG_SIZE) {
++		return sweet_res_take_list(sweet_res_big_free, SWEET_RES_BIG_COUNT, sweet_res_big_wait);
++	}
++#endif
++	if (size > SWEET_RES_SIZE) {
++		return NULL;
++	}
++	return sweet_res_take_list(sweet_res_free, SWEET_RES_COUNT, sweet_res_wait);
++}
++
+ static bool
+-sweet_res_give(IOMemoryDescriptor *md)
++sweet_res_give_list(IOMemoryDescriptor *md, IOBufferMemoryDescriptor **free_list, unsigned count,
++    IOBufferMemoryDescriptor **wait_list)
+ {
+ 	IOBufferMemoryDescriptor *mem = OSDynamicCast(IOBufferMemoryDescriptor, md);
+ 	bool kept = false;
+ 
+-	if (mem == NULL || mem->getCapacity() != SWEET_RES_SIZE) {
++	if (mem == NULL) {
+ 		return false;
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (mem->getRetainCount() == 1) {
+-		for (unsigned i = 0; i < SWEET_RES_COUNT && !kept; i++) {
+-			if (sweet_res_free[i] == NULL) {
+-				sweet_res_free[i] = mem;
++		for (unsigned i = 0; i < count && !kept; i++) {
++			if (free_list[i] == NULL) {
++				free_list[i] = mem;
+ 				kept = true;
+ 			}
+ 		}
+ 	}
+-	for (unsigned i = 0; i < 2 * SWEET_RES_COUNT && !kept; i++) {
+-		if (sweet_res_wait[i] == NULL) {
+-			sweet_res_wait[i] = mem;        /* (our reference stays: taken again only at retain count 1) */
++	for (unsigned i = 0; i < 2 * count && !kept; i++) {
++		if (wait_list[i] == NULL) {
++			wait_list[i] = mem;        /* (our reference stays: taken again only at retain count 1) */
+ 			kept = true;
+ 		}
+ 	}
+@@ -261,6 +316,25 @@ sweet_res_give(IOMemoryDescriptor *md)
+ 	return kept;
+ }
+ 
++static bool
++sweet_res_give(IOMemoryDescriptor *md)
++{
++	IOBufferMemoryDescriptor *mem = OSDynamicCast(IOBufferMemoryDescriptor, md);
++
++	if (mem == NULL) {
++		return false;
++	}
++	if (mem->getCapacity() == SWEET_RES_SIZE) {
++		return sweet_res_give_list(md, sweet_res_free, SWEET_RES_COUNT, sweet_res_wait);
++	}
++#if defined(SLA_GIC_V2)
++	if (mem->getCapacity() == SWEET_RES_BIG_SIZE) {
++		return sweet_res_give_list(md, sweet_res_big_free, SWEET_RES_BIG_COUNT, sweet_res_big_wait);
++	}
++#endif
++	return false;
++}
++
+ static int
+ sweet_scanout_alloc_slot(void)
+ {
+@@ -1137,9 +1211,17 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			uint64_t take = gpu_low ? sweet_round_upage(s->allocSize + 64ull * s->bytesPerRow) : s->allocSize;
+ 			if (gpu_low) {
+ 				sweet_res_fill();
++#if defined(SLA_GIC_V2)
++				if (s->bytesPerElement == 4 &&
++				    ((s->width >= 640 && s->height >= 1136 && take <= SWEET_RES_SIZE) ||
++				     (s->width >= 1000 && s->height >= 1000 && take > SWEET_RES_SIZE && take <= SWEET_RES_BIG_SIZE))) {
++					mem = sweet_res_take(take);
++				}
++#else
+ 				if (s->width >= 1000 && s->height >= 2000 && s->bytesPerElement == 4) {
+ 					mem = sweet_res_take(take);
+ 				}
++#endif
+ 			}
+ 			if (mem == NULL && gpu_low && take <= (16u << 20)) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
