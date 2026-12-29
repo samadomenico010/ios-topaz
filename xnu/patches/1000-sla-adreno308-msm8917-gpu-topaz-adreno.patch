@@ -1,0 +1,858 @@
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -12,10 +12,18 @@
+  * A610 has no GMU. Under Windows GPU memory stayed below 4 GiB; here the
+  * kernel has no RAM below 4 GiB at all, and the SMMU maps 36-bit addresses.
+  *
++ * SLA-L02 (MSM8917, Adreno 308 / A306A): the same RedwoodGPU interface, with
++ * the MSM8917 GCC clock/GDSC tree (gfx3d_clk_src from GPLL0/2 = 400 MHz), the
++ * TrustZone-owned GPU SMMU (secure id 18), A300 PM4/PFP microcode and the
++ * legacy PM4 packet format. All XNU-managed RAM on SLA is below 4 GiB, so the
++ * SMMU runs in pass-through and GPU addresses are physical addresses. Boot-arg
++ * gpu=1 starts it; firmware is read from /usr/share/firmware/topaz/a300_pm4.fw
++ * and a300_pfp.fw.
++ *
+  * Boot-arg gpu=1: a thread waits for the root filesystem, loads the firmware
+- * (/usr/share/firmware/topaz/{a610_zap.mdt,a610_zap.b02,a630_sqe.fw}), starts
+- * the GPU and publishes the RedwoodGPU service. gpu_mhz=600 runs the core at
+- * 600 MHz instead of 300.
++ * (/usr/share/firmware/topaz/{a610_zap.mdt,a610_zap.b02,a630_sqe.fw} on topaz,
++ * a300_pm4.fw/a300_pfp.fw on SLA), starts the GPU and publishes the RedwoodGPU
++ * service. gpu_mhz=600 runs the topaz core at 600 MHz instead of 300.
+  */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -55,6 +63,18 @@
+ uint32_t gpu_log;
+ }
+ 
++#if defined(SLA_GIC_V2)
++#define GCC_BASE        0x01800000ull
++#define GCC_SIZE        0x80000
++#define GPU_BASE        0x01c00000ull
++#define GPU_SIZE        0x20000
++#define SMMU_BASE       0x01f00000ull
++#define SMMU_SIZE       0x10000
++#define SMMU_CB0        0x8000
++/* GPU_CC does not exist on MSM8917; the topaz-only helpers below are not used. */
++#define GPUCC_BASE      0ull
++#define GPUCC_SIZE      0
++#else
+ #define GCC_BASE        0x01400000ull
+ #define GCC_SIZE        0x80000
+ #define GPUCC_BASE      0x05990000ull
+@@ -64,6 +84,7 @@
+ #define SMMU_BASE       0x059A0000ull
+ #define SMMU_SIZE       0x10000
+ #define SMMU_CB0        0x8000
++#endif
+ #define ZAP_REGION      0x55B15000ull
+ #define ZAP_REGION_SIZE 0x2000
+ #define GPU_PAS_ID      13
+@@ -75,6 +96,27 @@
+ #define RCG_UPDATE      (1u << 0)
+ #define SRC_GPLL0       5
+ 
++/* MSM8917 GCC / Adreno 306A (SLA) offsets */
++#define SLA_APCS_GPLL_ENA_VOTE              0x45000
++#define SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE 0x4500c
++#define SLA_GPLL0_VOTE                      (1u << 0)
++#define SLA_SMMU_VOTE                       ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 12) | (1u << 13))
++#define SLA_GFX_TBU_CBCR                    0x12010
++#define SLA_GFX_TCU_CBCR                    0x12020
++#define SLA_GTCU_AHB_CBCR                   0x12044
++#define SLA_SMMU_CFG_CBCR                   0x12038
++#define SLA_BIMC_GPU_CBCR                   0x59030
++#define SLA_BIMC_GFX_CBCR                   0x59034
++#define SLA_OXILI_AHB_CBCR                  0x59028
++#define SLA_OXILI_GFX3D_CBCR                0x59020
++#define SLA_GFX3D_CMD_RCGR                  0x59000
++#define SLA_GFX3D_CFG_RCGR                  (SLA_GFX3D_CMD_RCGR + 4)
++#define SLA_GDSC_OXILI_GX                   0x5901c
++#define SLA_GX_DOMAIN_MISC                  0x5b00c
++#define SLA_IOMMU_SECURE_ID                 0x12
++#define SCM_SVC_MP                          0x0c
++#define SCM_MP_RESTORE_SEC_CFG              0x02
++
+ #define SCM_FN(svc, cmd)    (0x42000000u | ((uint32_t)(svc) << 8) | (uint32_t)(cmd))
+ #define SCM_SVC_PIL         0x02
+ #define PIL_INIT_IMAGE      0x01
+@@ -85,24 +127,40 @@
+ 
+ #define RB_BYTES            0x8000
+ #define RB_DWORDS           (RB_BYTES / 4)
+-#define CP_INDIRECT_BUFFER  0x3f
++#define CP_INDIRECT_BUFFER  0x3f                /* topaz/legacy PFE */
++#define CP_INDIRECT_BUFFER_PFD 0x37             /* A3xx */
++#define CP_MEM_WRITE        0x3d
+ #define CP_EVENT_WRITE      0x46
+ #define CP_ME_INIT          0x48
++#define CP_NOP              0x10
++#define CP_WAIT_FOR_IDLE    0x26
+ #define CP_SET_SECURE_MODE  0x66
++#define CP_TYPE2_PKT        0x80000000u
+ #define CACHE_FLUSH_TS      4
+ 
+ #define VA_USER_START       0x01000000ull
+ #define VA_KERNEL           0xF0000000ull
++#if defined(SLA_GIC_V2)
++#define GMEM_SIZE           0x20000             /* A306A: 128 KiB */
++#else
+ #define GMEM_SIZE           0x21000             /* 128K + 4K (bengal), TopazGpuW */
++#endif
+ #define GMEM_BASE           0x100000
+ /* topaz: all kernel RAM is the upper DDR bank (0x1_40000000+): the SMMU takes 36-bit output addresses */
+ #define LOW_MASK            0x0000000ffffff000ull
+ 
+ #define FW_DIR              "/usr/share/firmware/topaz/"
+ 
+-static volatile uint8_t *gcc, *gpucc, *gpu, *smmu;
++static volatile uint8_t *gcc, *gpu, *smmu;
++#if !defined(SLA_GIC_V2)
++static volatile uint8_t *gpucc;
++#endif
+ static bool ready, failed, smmu_on;
++#if defined(SLA_GIC_V2)
++static uint32_t wptr, seqno, core_mhz = 400;
++#else
+ static uint32_t wptr, seqno, core_mhz = 300;
++#endif
+ static IOLock *hw_lock;
+ 
+ struct kbuf {
+@@ -159,6 +217,7 @@
+  * reserved regions in the stock DT, not given to the kernel): a pool of it is
+  * the GPU's, mapped write-combined (Normal non-cacheable: no cache upkeep).
+  */
++#if !defined(SLA_GIC_V2)
+ #define GPU_POOL_BASE       0x90000000ull
+ #define GPU_POOL_SIZE       0x40000000ull       /* 1 GB */
+ #define GPU_POOL_UNIT       0x10000ull          /* 64 KB */
+@@ -212,6 +271,7 @@
+ 	}
+ 	return 0;
+ }
++#endif
+ 
+ /*
+  * A descriptor for pool memory. The cache mode goes into the descriptor itself:
+@@ -230,7 +290,11 @@
+ }
+ 
+ /* boot-arg gpu_midmem=1: the ADT gives the kernel RAM below 4 GiB (mkadt.py --midmem), GPU memory is the kernel's */
++#if defined(SLA_GIC_V2)
++static uint32_t gpu_midmem = 1;         /* SLA kernel RAM is 0x94000000-0xffffefff: already below 4 GiB */
++#else
+ static uint32_t gpu_midmem;
++#endif
+ extern "C" bool topaz_gpu_midmem(void);
+ bool
+ topaz_gpu_midmem(void)
+@@ -243,6 +307,14 @@
+ uint64_t
+ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ {
++#if defined(SLA_GIC_V2)
++	/* No raw GPA pool on SLA: 0x90000000 is the display splash region, and XNU RAM is below 4 GiB. */
++	(void)size;
++	if (va != NULL) {
++		*va = NULL;
++	}
++	return 0;
++#else
+ 	uint64_t pa;
+ 
+ 	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
+@@ -279,6 +351,7 @@
+ 		*va = gpu_chunk_va[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
+ 	}
+ 	return pa;
++#endif
+ }
+ 
+ static void pool_give_back(uint64_t pa, uint64_t size);
+@@ -292,10 +365,15 @@
+ static void
+ pool_give_back(uint64_t pa, uint64_t size)
+ {
++#if defined(SLA_GIC_V2)
++	(void)pa;
++	(void)size;
++#else
+ 	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
+ 	if (pa >= GPU_POOL_BASE && pa + size <= GPU_POOL_BASE + GPU_POOL_SIZE) {
+ 		range_free(pool_free, &pool_free_count, 2048, pa, size);
+ 	}
++#endif
+ }
+ /* boot-arg gpu_identity (default 1): the SMMU passes addresses through (TopazGpuW G1), GPU VA = PA */
+ static uint32_t gpu_identity = 1;
+@@ -368,6 +446,7 @@
+  * f = 19.2 MHz * (L + alpha / 2^16) at the stock OPPs. The GX voltage corner is not voted (RPM):
+  * high rates run on whatever the bootloader left and may hang (gpu_mhz is opt-in).
+  */
++#if !defined(SLA_GIC_V2)
+ #define ZP_MODE        0x00
+ #define ZP_L           0x04
+ #define ZP_ALPHA       0x08
+@@ -531,6 +610,113 @@
+ 	branch_on(gpucc, 0x1060, "gpucc_gx_cxo");
+ 	return true;
+ }
++#else /* SLA_GIC_V2 */
++static bool
++sla_halt_ok(uint32_t cbcr)
++{
++	uint32_t v = rd(gcc, cbcr) & 0xF0000000u;
++
++	return v == 0 || v == 0x20000000u;
++}
++
++static bool
++sla_branch_on(uint32_t cbcr, const char *name)
++{
++	rmw(gcc, cbcr, 0, CBCR_EN);
++	bool ok = false;
++	for (uint32_t i = 0; i < 500; i++) {
++		if (sla_halt_ok(cbcr)) {
++			ok = true;
++			break;
++		}
++		IODelay(1);
++	}
++	IOLog("TopazGPU: SLA clock %s: CBCR %08x%s\n", name, rd(gcc, cbcr), ok ? "" : " (halt timeout)");
++	return true;                                    /* Linux's clk ops only warn on a halt timeout */
++}
++
++static bool
++sla_vote_on(uint32_t vote, uint32_t mask, uint32_t cbcr, const char *name)
++{
++	rmw(gcc, vote, 0, mask);
++	bool ok = false;
++	for (uint32_t i = 0; i < 500; i++) {
++		if (sla_halt_ok(cbcr)) {
++			ok = true;
++			break;
++		}
++		IODelay(1);
++	}
++	IOLog("TopazGPU: SLA clock %s: CBCR %08x vote %08x%s\n", name, rd(gcc, cbcr), rd(gcc, vote),
++	    ok ? "" : " (halt timeout)");
++	return true;
++}
++
++static bool
++power_up(void)
++{
++	uint32_t gdscr, misc, cfg;
++
++	IOLog("TopazGPU: SLA power: GDSC %08x GX_MISC %08x gfx3d CMD %08x CFG %08x CBCR ahb %08x gfx %08x bimc_gfx %08x bimc_gpu %08x\n",
++	    rd(gcc, SLA_GDSC_OXILI_GX), rd(gcc, SLA_GX_DOMAIN_MISC), rd(gcc, SLA_GFX3D_CMD_RCGR),
++	    rd(gcc, SLA_GFX3D_CFG_RCGR), rd(gcc, SLA_OXILI_AHB_CBCR), rd(gcc, SLA_OXILI_GFX3D_CBCR),
++	    rd(gcc, SLA_BIMC_GFX_CBCR), rd(gcc, SLA_BIMC_GPU_CBCR));
++
++	/* GPLL0 is 800 MHz; gfx3d_clk_src selects GPLL0/2 = 400 MHz. */
++	rmw(gcc, SLA_APCS_GPLL_ENA_VOTE, 0, SLA_GPLL0_VOTE);
++	IOLog("TopazGPU: SLA GPLL0 vote %08x\n", rd(gcc, SLA_APCS_GPLL_ENA_VOTE));
++
++	/* SMMU + TCU local votes (APCS_SMMU_CLOCK_BRANCH_ENA_VOTE). */
++	sla_vote_on(SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE, 1u << 2, SLA_GFX_TCU_CBCR, "gcc_gfx_tcu_clk");
++	sla_vote_on(SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE, 1u << 3, SLA_GFX_TBU_CBCR, "gcc_gfx_tbu_clk");
++	sla_vote_on(SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE, 1u << 13, SLA_GTCU_AHB_CBCR, "gcc_gtcu_ahb_clk");
++	sla_vote_on(SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE, 1u << 12, SLA_SMMU_CFG_CBCR, "gcc_smmu_cfg_clk");
++	sla_vote_on(SLA_APCS_SMMU_CLOCK_BRANCH_ENA_VOTE, 1u << 1, 0x12018, "gcc_apss_tcu_clk");
++
++	/* gfx3d_clk_src: force root on while configuring, then GPLL0/2 = 400 MHz. */
++	rmw(gcc, SLA_GFX3D_CMD_RCGR, 0, 1u << 1);
++	bool root_ok = poll(gcc, SLA_GFX3D_CMD_RCGR, 1u << 31, 0, 500);
++	cfg = rd(gcc, SLA_GFX3D_CFG_RCGR);
++	cfg &= ~((0x7u << 8) | 0x1fu);
++	cfg |= (1u << 8) | 3u;
++	wr(gcc, SLA_GFX3D_CFG_RCGR, cfg);
++	rmw(gcc, SLA_GFX3D_CMD_RCGR, 0, RCG_UPDATE);
++	bool upd_ok = poll(gcc, SLA_GFX3D_CMD_RCGR, RCG_UPDATE, 0, 500);
++	IOLog("TopazGPU: SLA gfx3d_clk_src: root %d upd %d CMD %08x CFG %08x\n", root_ok, upd_ok,
++	    rd(gcc, SLA_GFX3D_CMD_RCGR), rd(gcc, SLA_GFX3D_CFG_RCGR));
++
++	/* GDSC wait values from downstream gdsc_probe; clear HW control, clamp IO and SW_COLLAPSE. */
++	gdscr = rd(gcc, SLA_GDSC_OXILI_GX);
++	gdscr &= ~((0xFu << 20) | (0xFu << 16) | (0xFu << 12));
++	gdscr &= ~((1u << 1) | (1u << 2));
++	gdscr |= (2u << 20) | (8u << 16) | (5u << 12);
++	wr(gcc, SLA_GDSC_OXILI_GX, gdscr);
++	misc = rd(gcc, SLA_GX_DOMAIN_MISC);
++	wr(gcc, SLA_GX_DOMAIN_MISC, misc & ~1u);
++	gdscr = rd(gcc, SLA_GDSC_OXILI_GX);
++	wr(gcc, SLA_GDSC_OXILI_GX, gdscr & ~GDSC_COLLAPSE);
++	IODelay(1);
++	bool pwr_ok = poll(gcc, SLA_GDSC_OXILI_GX, GDSC_PWR_ON, GDSC_PWR_ON, 2000);
++	IOLog("TopazGPU: SLA GDSC gdscr %08x->%08x GX_MISC %08x->%08x PWR_ON %d\n", gdscr,
++	    rd(gcc, SLA_GDSC_OXILI_GX), misc, rd(gcc, SLA_GX_DOMAIN_MISC), pwr_ok);
++	if (!pwr_ok) {
++		return false;
++	}
++
++	/* kgsl enables the interface/bus branches after the rail: alt_mem, mem, iface, core. */
++	sla_branch_on(SLA_BIMC_GPU_CBCR, "gcc_bimc_gpu_clk");
++	sla_branch_on(SLA_BIMC_GFX_CBCR, "gcc_bimc_gfx_clk");
++	sla_branch_on(SLA_OXILI_AHB_CBCR, "gcc_oxili_ahb_clk");
++	sla_branch_on(SLA_OXILI_GFX3D_CBCR, "gcc_oxili_gfx3d_clk");
++
++	/* The branch now keeps the RCG root on; release the force-enable vote. */
++	rmw(gcc, SLA_GFX3D_CMD_RCGR, 1u << 1, 0);
++	IOLog("TopazGPU: SLA clocks: gfx3d CMD %08x CFG %08x CBCR gfx %08x ahb %08x bimc_gfx %08x bimc_gpu %08x\n",
++	    rd(gcc, SLA_GFX3D_CMD_RCGR), rd(gcc, SLA_GFX3D_CFG_RCGR), rd(gcc, SLA_OXILI_GFX3D_CBCR),
++	    rd(gcc, SLA_OXILI_AHB_CBCR), rd(gcc, SLA_BIMC_GFX_CBCR), rd(gcc, SLA_BIMC_GPU_CBCR));
++	return true;
++}
++#endif /* SLA_GIC_V2 */
+ 
+ /* ---------------------------------------------------------------- TrustZone: the zap shader */
+ 
+@@ -565,6 +751,7 @@
+ 	return args[0];
+ }
+ 
++#if !defined(SLA_GIC_V2)
+ static bool
+ zap_load(void)
+ {
+@@ -639,6 +826,7 @@
+ 	OSSafeReleaseNULL(meta.md);
+ 	return ok;
+ }
++#endif /* !SLA_GIC_V2 */
+ 
+ /* ---------------------------------------------------------------- SMMU stage-1 tables (4 KB granule) */
+ 
+@@ -729,13 +917,60 @@
+ static void
+ smmu_fault(const char *tag)
+ {
++#if defined(SLA_GIC_V2)
++	IOLog("TopazGPU: [%s] SLA SMMU CB0 FSR %08x FAR %08x%08x FSYNR0 %08x FSYNR1 %08x PAR %08x%08x\n", tag,
++	    rd(smmu, SMMU_CB0 + 0x58), rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60),
++	    rd(smmu, SMMU_CB0 + 0x68), rd(smmu, SMMU_CB0 + 0x6c), rd(smmu, SMMU_CB0 + 0x54), rd(smmu, SMMU_CB0 + 0x50));
++#else
+ 	IOLog("TopazGPU: [%s] SMMU gfsr %08x CB0 FSR %08x FAR %08x%08x FSYNR0 %08x\n", tag, rd(smmu, 0x48),
+ 	    rd(smmu, SMMU_CB0 + 0x58), rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60), rd(smmu, SMMU_CB0 + 0x68));
++#endif
+ }
+ 
+ static bool
+ smmu_setup(void)
+ {
++#if defined(SLA_GIC_V2)
++	uint64_t st, res = 0;
++
++	IOLog("TopazGPU: SLA SMMU before: CB0 SCTLR %08x TTBR0 %08x%08x TCR %08x TCR2 %08x FSR %08x FAR %08x%08x\n",
++	    rd(smmu, SMMU_CB0 + 0x00), rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20),
++	    rd(smmu, SMMU_CB0 + 0x30), rd(smmu, SMMU_CB0 + 0x10), rd(smmu, SMMU_CB0 + 0x58),
++	    rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60));
++	st = scm(SCM_FN(SCM_SVC_MP, SCM_MP_RESTORE_SEC_CFG), 2, SLA_IOMMU_SECURE_ID, 0, 0, &res);
++	IOLog("TopazGPU: SLA SMMU restore_sec_cfg(%#x, 0): st %#llx ret %#llx\n", SLA_IOMMU_SECURE_ID, st, res);
++	IOLog("TopazGPU: SLA SMMU after TZ: CB0 SCTLR %08x TTBR0 %08x%08x TCR %08x TCR2 %08x FSR %08x\n",
++	    rd(smmu, SMMU_CB0 + 0x00), rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20),
++	    rd(smmu, SMMU_CB0 + 0x30), rd(smmu, SMMU_CB0 + 0x10), rd(smmu, SMMU_CB0 + 0x58));
++
++	IOLog("TopazGPU: SLA SMMU global: CR0 %08x NSCR0 %08x ACR %08x IDR0 %08x IDR1 %08x IDR2 %08x SMR0 %08x SMR1 %08x S2CR0 %08x S2CR1 %08x CBAR0 %08x CBA2R0 %08x\n",
++	    rd(smmu, 0x0000), rd(smmu, 0x0400), rd(smmu, 0x0010), rd(smmu, 0x0020), rd(smmu, 0x0024),
++	    rd(smmu, 0x0028), rd(smmu, 0x0800), rd(smmu, 0x0804), rd(smmu, 0x0C00), rd(smmu, 0x0C04),
++	    rd(smmu, 0x1000), rd(smmu, 0x1800));
++
++	/* All XNU RAM is below 4 GiB: reset CB0 and run it in bypass (SCTLR.M=0, GPU address = PA). */
++	wr(smmu, SMMU_CB0 + 0x000, 0);                  /* SCTLR off */
++	/* (MMU-500 keeps CB_ACTLR: it still matters for micro-TLB caching in bypass) */
++	wr(smmu, SMMU_CB0 + 0x008, 0);                  /* RESUME */
++	wr(smmu, SMMU_CB0 + 0x010, 0);                  /* TCR2 */
++	wr(smmu, SMMU_CB0 + 0x020, 0);                  /* TTBR0 low */
++	wr(smmu, SMMU_CB0 + 0x024, 0);                  /* TTBR0 high */
++	wr(smmu, SMMU_CB0 + 0x030, 0);                  /* TTBCR/TCR */
++	wr(smmu, SMMU_CB0 + 0x050, 0);                  /* PAR low */
++	wr(smmu, SMMU_CB0 + 0x054, 0);                  /* PAR high */
++	wr(smmu, SMMU_CB0 + 0x058, 0xFFFFFFFF);         /* FSR clear */
++	wr(smmu, SMMU_CB0 + 0x05C, 0);                  /* FSRRESTORE */
++	wr(smmu, SMMU_CB0 + 0x060, 0);                  /* FAR low */
++	wr(smmu, SMMU_CB0 + 0x064, 0);                  /* FAR high */
++	tlb_flush();
++	smmu_on = true;
++	IOLog("TopazGPU: SLA SMMU bypass: SMR0 %08x S2CR0 %08x CBAR0 %08x CB0 SCTLR %08x TTBR0 %08x%08x TCR %08x TCR2 %08x FSR %08x FAR %08x%08x FSYNR0 %08x FSYNR1 %08x\n",
++	    rd(smmu, 0x0800), rd(smmu, 0x0C00), rd(smmu, 0x1000),
++	    rd(smmu, SMMU_CB0 + 0x00), rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20),
++	    rd(smmu, SMMU_CB0 + 0x30), rd(smmu, SMMU_CB0 + 0x10), rd(smmu, SMMU_CB0 + 0x58),
++	    rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60), rd(smmu, SMMU_CB0 + 0x68), rd(smmu, SMMU_CB0 + 0x6C));
++	return true;
++#else
+ 	IOLog("TopazGPU: smmu: tables\n");
+ 	if (l1.va == NULL && !table_alloc(&l1)) {
+ 		return false;
+@@ -759,6 +994,7 @@
+ 	    rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20), rd(smmu, SMMU_CB0), rd(smmu, SMMU_CB0 + 0x30),
+ 	    rd(smmu, SMMU_CB0 + 0x10), rd(smmu, 0x20), rd(smmu, 0x28), rd(smmu, 0x0), gpu_identity ? " (identity)" : "");
+ 	return true;
++#endif
+ }
+ 
+ static bool
+@@ -850,6 +1086,12 @@
+ 	return 0x70000000u | cnt | (par(cnt) << 15) | ((op & 0x7F) << 16) | (par(op) << 23);
+ }
+ 
++static uint32_t
++pkt3(uint32_t op, uint32_t cnt)
++{
++	return 0xC0000000u | ((cnt - 1) << 16) | ((op & 0xFF) << 8);
++}
++
+ static void
+ emit(uint32_t v)
+ {
+@@ -861,13 +1103,21 @@
+ kick(void)
+ {
+ 	sweet_dcache_clean((vm_offset_t)ring.va, RB_BYTES);
++#if defined(SLA_GIC_V2)
++	gpu_wr(0x1C5, wptr % RB_DWORDS);                /* CP_RB_WPTR */
++#else
+ 	gpu_wr(0x807, wptr % RB_DWORDS);                /* CP_RB_WPTR */
++#endif
+ }
+ 
+ static uint32_t
+ ring_free(void)
+ {
++#if defined(SLA_GIC_V2)
++	uint32_t r = gpu_rd(0x1C4) & (RB_DWORDS - 1), w = wptr % RB_DWORDS;
++#else
+ 	uint32_t r = gpu_rd(0x806), w = wptr % RB_DWORDS;
++#endif
+ 	return (r + RB_DWORDS - w - 1) % RB_DWORDS;
+ }
+ 
+@@ -875,17 +1125,28 @@
+ ring_idle(uint32_t ms)
+ {
+ 	for (uint32_t i = 0; i < ms * 100; i++) {
++#if defined(SLA_GIC_V2)
++		if ((gpu_rd(0x1C4) & (RB_DWORDS - 1)) == (wptr % RB_DWORDS) &&
++		    (gpu_rd(0x30) & 0x7ffffffe) == 0) {
++#else
+ 		if (gpu_rd(0x806) == wptr % RB_DWORDS) {
++#endif
+ 			return true;
+ 		}
+ 		IODelay(10);
+ 	}
++#if defined(SLA_GIC_V2)
++	IOLog("TopazGPU: SLA ring stuck: rptr %u wptr %u RBBM_STATUS %08x CP_ME_STATUS %08x CP_HW_FAULT %08x CP_RB_RPTR %08x\n",
++	    gpu_rd(0x1C4) & (RB_DWORDS - 1), wptr % RB_DWORDS, gpu_rd(0x30), gpu_rd(0x1F7), gpu_rd(0x45C), gpu_rd(0x1C4));
++#else
+ 	IOLog("TopazGPU: ring stuck: rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x\n", gpu_rd(0x806),
+ 	    wptr % RB_DWORDS, gpu_rd(0x210), gpu_rd(0x821));
++#endif
+ 	smmu_fault("ring");
+ 	return false;
+ }
+ 
++#if !defined(SLA_GIC_V2)
+ static const uint32_t a612_hwcg[][2] = {        /* Linux a6xx_catalog.c a612_hwcg (a610 uses it) */
+ 	{ 0x000B0, 0x22222222 }, { 0x000B4, 0x02222220 }, { 0x000B8, 0x00000081 }, { 0x000BC, 0x0000f3cf },
+ 	{ 0x000C0, 0x22222222 }, { 0x000C4, 0x22222222 }, { 0x000C8, 0x22222222 }, { 0x000CC, 0x00022222 },
+@@ -1000,15 +1261,221 @@
+ 	IOLog("TopazGPU: CP up (ME_INIT, SET_SECURE_MODE 0), core %u MHz\n", core_mhz);
+ 	return true;
+ }
++#else /* SLA_GIC_V2 */
++/*
++ * A306A / MSM8917 hardware setup and CP start, from the downstream msm8917
++ * adreno_a3xx.c (a306a_vbif, a3xx_start, a3xx_protect_init, a3xx_rb_start and
++ * a3xx_send_me_init). The ring uses the legacy type-3 PM4 encoding.
++ */
++static void
++sla_protect_reg(uint32_t *index, uint32_t reg, uint32_t mask_len)
++{
++	uint32_t val = 0x60000000u | ((mask_len & 0x1fu) << 24) | ((reg << 2) & 0xfffffu);
++
++	gpu_wr(0x460 + *index, val);
++	(*index)++;
++}
++
++static void
++hw_init_regs(void)
++{
++	uint32_t p = 0;
++
++	/* VBIF a306a_vbif. */
++	gpu_wr(0x3049, 0x00000003);                     /* ROUND_ROBIN_QOS_ARB */
++	gpu_wr(0x3034, 0x00000010);                     /* OUT_RD_LIM_CONF0 */
++	gpu_wr(0x3035, 0x00000010);                     /* OUT_WR_LIM_CONF0 */
++
++	/* a3xx_start() RBBM setup. */
++	gpu_wr(0x88, 0xffffffff);                       /* RBBM_GPU_BUSY_MASKED */
++	gpu_wr(0x12, 0x10);                             /* RBBM_SP_HYST_CNT */
++	gpu_wr(0x33, 0x10);                             /* RBBM_WAIT_IDLE_CLOCKS_CTL */
++	gpu_wr(0x20, 0x00000001);                       /* RBBM_AHB_CTL0 */
++	gpu_wr(0x21, 0xa6ffffff);                       /* RBBM_AHB_CTL1 */
++	gpu_wr(0x100, 0x00030000);                      /* RBBM_RBBM_CTL */
++	gpu_wr(0x50, (1u << 16) | 0xfff);               /* RBBM_INTERFACE_HANG_INT_CTL */
++	gpu_wr(0xe82, 0x00000001);                      /* UCHE_CACHE_MODE_CONTROL_REG */
++	gpu_wr(0xea6, 0x00000007);                      /* UCHE_CACHE_WAYS_VFD */
++	gpu_wr(0x10, 0xaaaaaaaa);                       /* RBBM_CLOCK_CTL default */
++	gpu_wr(0x80, 0x00000001);                       /* RBBM_PERFCTR_CTL */
++	gpu_wr(0x63, 0);                                /* RBBM_INT_0_MASK: polled, no IRQ handler */
++
++	/* a3xx_protect_init(): RBBM/CP/RB/VBIF plus the GPU SMMU aperture (0xa000, 0x1000 bytes). */
++	gpu_wr(0x45e, 0x00000007);                      /* CP_PROTECT_CTRL */
++	sla_protect_reg(&p, 0x18, 0);
++	sla_protect_reg(&p, 0x20, 2);
++	sla_protect_reg(&p, 0x33, 0);
++	sla_protect_reg(&p, 0x42, 0);
++	sla_protect_reg(&p, 0x50, 4);
++	sla_protect_reg(&p, 0x63, 0);
++	sla_protect_reg(&p, 0x100, 4);
++	sla_protect_reg(&p, 0x1c0, 5);
++	sla_protect_reg(&p, 0x1ec, 1);
++	sla_protect_reg(&p, 0x1f6, 1);
++	sla_protect_reg(&p, 0x1f8, 2);
++	sla_protect_reg(&p, 0x45e, 2);
++	sla_protect_reg(&p, 0x460, 4);
++	sla_protect_reg(&p, 0xcc0, 0);
++	sla_protect_reg(&p, 0x3000, 6);
++	sla_protect_reg(&p, 0x2800, 10);                /* SMMU registers at GPU 0xa000 */
++
++	gpu_wr(0x1fc, 0x0a000000);                      /* CP_DEBUG: (1<<27)|(1<<25) */
++	gpu_wr(0x1d5, 0x000e0602);                      /* CP_QUEUE_THRESHOLDS */
++	IOLog("TopazGPU: SLA hw_init: %u protect regs, VBIF %08x/%08x/%08x CP_DEBUG %08x QUEUE %08x\n",
++	    p, gpu_rd(0x3049), gpu_rd(0x3034), gpu_rd(0x3035), gpu_rd(0x1fc), gpu_rd(0x1d5));
++}
++
++static bool
++sla_load_ucode(uint32_t reg_addr, uint32_t reg_data, const void *fw, size_t fw_size,
++    const char *name)
++{
++	const uint32_t *w = (const uint32_t *)fw;
++
++	if (fw == NULL || fw_size <= 4 || (fw_size & 3) != 0) {
++		IOLog("TopazGPU: SLA %s ucode bad size %zu\n", name, fw_size);
++		return false;
++	}
++	gpu_wr(reg_addr, 0);
++	for (size_t i = 1; i < fw_size / 4; i++) {
++		gpu_wr(reg_data, w[i]);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IOLog("TopazGPU: SLA %s ucode: %zu dwords loaded at 0\n", name, fw_size / 4 - 1);
++	return true;
++}
++
++static bool
++sla_g0_test(void)
++{
++	const uint32_t marker = 0xc0ffee01u, fence = 0xc0ffee02u;
++	uint32_t got = 0, ts = 0, status = 0;
++
++	*(volatile uint32_t *)(mem.va + 8) = 0;
++	*(volatile uint32_t *)(mem.va + 0) = 0;
++	sweet_dcache_flush((vm_offset_t)mem.va, 64);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	emit(pkt3(CP_MEM_WRITE, 2));                    /* legacy: addr, value */
++	emit((uint32_t)(mem.iova + 8));
++	emit(marker);
++	emit(pkt3(CP_EVENT_WRITE, 3));                  /* legacy: event, addr, value */
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)mem.iova);
++	emit(fence);
++	emit(CP_TYPE2_PKT);
++	kick();
++
++	status = 0;
++	for (uint32_t i = 0; i < 2000; i++) {
++		sweet_dcache_flush((vm_offset_t)mem.va, 64);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		got = *(volatile uint32_t *)(mem.va + 8);
++		ts = *(volatile uint32_t *)(mem.va + 0);
++		if (ts == fence) {
++			break;
++		}
++		IODelay(500);
++	}
++	status = gpu_rd(0x30);
++	if (got != marker || ts != fence) {
++		IOLog("TopazGPU: SLA G0 FAIL: marker %08x (want %08x) ts %08x (want %08x) RBBM_STATUS %08x CP_ME_STATUS %08x CP_HW_FAULT %08x CP_PROTECT_STATUS %08x CP_IB1_BASE %08x IB1_BUFSZ %08x\n",
++		    got, marker, ts, fence, status, gpu_rd(0x1f7), gpu_rd(0x45c), gpu_rd(0x45f),
++		    gpu_rd(0x458), gpu_rd(0x459));
++		smmu_fault("g0");
++		return false;
++	}
++	IOLog("TopazGPU: SLA G0 PASS: CP_MEM_WRITE %08x, CACHE_FLUSH_TS %08x, RBBM_STATUS %08x CP_ME_STATUS %08x\n",
++	    got, ts, status, gpu_rd(0x1f7));
++	return true;
++}
++
++static bool
++cp_start(void)
++{
++	void *pm4 = NULL, *pfp = NULL;
++	size_t pm4_size = 0, pfp_size = 0;
++	bool ok = false;
++	int e1, e2;
++	static const uint32_t me_init[17] = {
++		0x000003f7, 0x00000000, 0x00000000, 0x00000000, 0x00000080, 0x00000100,
++		0x00000180, 0x00006600, 0x00000150, 0x0000014e, 0x00000154, 0x00000001,
++		0x00000000, 0x00000000, 0x20000000, 0x00000000, 0x00000000,
++	};
++
++	e1 = topaz_fw_read(FW_DIR "a300_pm4.fw", &pm4, &pm4_size);
++	e2 = topaz_fw_read(FW_DIR "a300_pfp.fw", &pfp, &pfp_size);
++	if (e1 || e2) {
++		IOLog("TopazGPU: SLA firmware read: a300_pm4.fw %d (%zu B), a300_pfp.fw %d (%zu B)\n",
++		    e1, pm4_size, e2, pfp_size);
++		goto out;
++	}
++	IOLog("TopazGPU: SLA firmware: a300_pm4.fw %zu bytes, a300_pfp.fw %zu bytes\n", pm4_size, pfp_size);
++
++	if ((ring.md == NULL && (!kbuf_alloc(&ring, RB_BYTES) || !kbuf_map(&ring))) ||
++	    (mem.md == NULL && (!kbuf_alloc(&mem, PAGE_SIZE) || !kbuf_map(&mem)))) {
++		IOLog("TopazGPU: SLA CP buffers failed\n");
++		goto out;
++	}
++	IOLog("TopazGPU: SLA ring at GPU %#llx, mem at GPU %#llx\n", ring.iova, mem.iova);
++	if (ring.iova == 0 || mem.iova == 0 || (ring.iova >> 32) != 0 || (mem.iova >> 32) != 0) {
++		IOLog("TopazGPU: SLA CP buffers not in 32-bit GPU address space: ring %#llx mem %#llx\n",
++		    ring.iova, mem.iova);
++		goto out;
++	}
++	tlb_flush();
++	hw_init_regs();
++
++	/* a3xx_rb_start(): ring control, AHB microcode load, release ME_HALT. */
++	gpu_wr(0x1c1, 12 | (1u << 27));                 /* CP_RB_CNTL: log2(8192/2)=12, no RPTR shadow */
++	gpu_wr(0x1c0, (uint32_t)ring.iova);             /* CP_RB_BASE (32-bit) */
++	if (!sla_load_ucode(0x1f8, 0x1fa, pm4, pm4_size, "PM4") ||
++	    !sla_load_ucode(0x1c9, 0x1ca, pfp, pfp_size, "PFP")) {
++		goto out;
++	}
++	gpu_wr(0x1f6, 0);                               /* CP_ME_CNTL: clear ME_HALT */
++	wptr = 0;
++	gpu_wr(0x1c5, 0);                               /* CP_RB_WPTR */
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	emit(pkt3(CP_ME_INIT, 17));
++	for (unsigned i = 0; i < 17; i++) {
++		emit(me_init[i]);
++	}
++	emit(CP_TYPE2_PKT);
++	kick();
++	if (!ring_idle(100)) {
++		goto out;
++	}
++	if (!sla_g0_test()) {
++		goto out;
++	}
++	IOLog("TopazGPU: CP up (A300 PM4/PFP, legacy ME_INIT, G0 ok), core %u MHz\n", core_mhz);
++	ok = true;
++out:
++	if (pm4 != NULL) {
++		topaz_fw_free(pm4, pm4_size);
++	}
++	if (pfp != NULL) {
++		topaz_fw_free(pfp, pfp_size);
++	}
++	return ok;
++}
++#endif /* SLA_GIC_V2 */
+ 
+ static bool
+ hw_start(void)
+ {
+ 	gcc = (volatile uint8_t *)ml_io_map(GCC_BASE, GCC_SIZE);
++#if !defined(SLA_GIC_V2)
+ 	gpucc = (volatile uint8_t *)ml_io_map(GPUCC_BASE, GPUCC_SIZE);
++#endif
+ 	gpu = (volatile uint8_t *)ml_io_map(GPU_BASE, GPU_SIZE);
+ 	smmu = (volatile uint8_t *)ml_io_map(SMMU_BASE, SMMU_SIZE);
++#if defined(SLA_GIC_V2)
++	if (gcc == NULL || gpu == NULL || smmu == NULL) {
++#else
+ 	if (gcc == NULL || gpucc == NULL || gpu == NULL || smmu == NULL) {
++#endif
+ 		IOLog("TopazGPU: map failed\n");
+ 		return false;
+ 	}
+@@ -1017,8 +1484,13 @@
+ 	if (!power_up()) {
+ 		return false;
+ 	}
++#if defined(SLA_GIC_V2)
++	IOLog("TopazGPU: SLA powered: RBBM_STATUS %08x\n", gpu_rd(0x30));
++	return smmu_setup() && cp_start();
++#else
+ 	IOLog("TopazGPU: powered: RBBM_STATUS %08x\n", gpu_rd(0x210));
+ 	return zap_load() && smmu_setup() && cp_start();
++#endif
+ }
+ 
+ /* ---------------------------------------------------------------- the interface RedwoodGPU.cpp uses */
+@@ -1032,6 +1504,25 @@
+ bool
+ redwood_gpu_parameter(uint32_t which, uint64_t *value)
+ {
++#if defined(SLA_GIC_V2)
++	switch (which) {
++	case 0x01: *value = 0; return true;                   /* GPU_ID: chip_id identifies A306A (FD306A) */
++	case 0x02: *value = GMEM_SIZE; return true;             /* GMEM_SIZE: 128 KiB */
++	case 0x03: *value = 0x03000620; return true;            /* CHIP_ID: A306A */
++	case 0x04: *value = core_mhz * 1000000ull; return true; /* MAX_FREQ */
++	case 0x05: *value = 0; return true;                     /* TIMESTAMP: no verified A3xx source */
++	case 0x06: *value = GMEM_BASE; return true;             /* GMEM_BASE: UCHE GMEM at 0x100000 */
++	case 0x07: *value = 1; return true;                     /* PRIORITIES */
++	case 0x08: case 0x09: case 0x0a: case 0x11:             /* PP_PGTABLE FAULTS SUSPENDS RAYTRACING */
++		*value = 0;
++		return true;
++	case 0x10: case 0x12: case 0x13:                        /* no UBWC/highest-bank/macrotile on A3xx */
++		*value = 0;
++		return true;
++	default:
++		return false;                                   /* VA_START/VA_SIZE: addresses are ours to give */
++	}
++#else
+ 	switch (which) {
+ 	case 0x01: *value = 610; return true;                   /* GPU_ID */
+ 	case 0x02: *value = GMEM_SIZE; return true;             /* GMEM_SIZE */
+@@ -1051,8 +1542,8 @@
+ 	default:
+ 		return false;                                   /* VA_START/VA_SIZE: addresses are ours to give */
+ 	}
++#endif
+ }
+-
+ bool
+ redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
+@@ -1124,6 +1615,53 @@
+ uint32_t
+ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
++#if defined(SLA_GIC_V2)
++	uint32_t total = 3 * count + 5, at, skip = 0, need;
++
++	if (!ready) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if ((addresses[i] >> 32) != 0) {
++			IOLog("TopazGPU: SLA IB %u address %#llx above 32 bits\n", i, addresses[i]);
++			return 0;
++		}
++	}
++	IOLockLock(hw_lock);
++	at = wptr % RB_DWORDS;
++	if (at != 0 && at + total > RB_DWORDS - 1) {
++		skip = RB_DWORDS - at;                  /* CP_NOP to the end: keep packets unsplit */
++	}
++	need = total + skip;
++	for (int spin = 0; ring_free() < need && spin < 20000; spin++) {
++		IODelay(100);
++	}
++	if (ring_free() < need) {
++		IOLockUnlock(hw_lock);
++		return 0;
++	}
++	if (skip != 0) {
++		emit(pkt3(CP_NOP, skip - 1));
++		wptr += skip - 1;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		emit(pkt3(CP_INDIRECT_BUFFER_PFD, 2));  /* legacy: 32-bit addr, dword count */
++		emit((uint32_t)addresses[i]);
++		emit(words[i]);
++	}
++	if (++seqno == 0) {
++		seqno = 1;
++	}
++	uint32_t fence = seqno;
++	emit(pkt3(CP_EVENT_WRITE, 3));                  /* legacy: event, 32-bit addr, value */
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)mem.iova);
++	emit(fence);
++	emit(CP_TYPE2_PKT);
++	kick();
++	IOLockUnlock(hw_lock);
++	return fence;
++#else
+ 	uint32_t need = 4 * count + 5;
+ 
+ 	if (!ready) {
+@@ -1155,24 +1693,39 @@
+ 	kick();
+ 	IOLockUnlock(hw_lock);
+ 	return fence;
++#endif
+ }
+-
+ void
+ redwood_gpu_report(const char *why)
+ {
++#if defined(SLA_GIC_V2)
++	if (mem.va != NULL) {
++		sweet_dcache_flush((vm_offset_t)mem.va, 64);
++	}
++	IOLog("TopazGPU: SLA %s: fence %u done %u rptr %u wptr %u RBBM_STATUS %08x CP_ME_STATUS %08x CP_HW_FAULT %08x CP_PROTECT_STATUS %08x IB1 %08x rem %u\n",
++	    why, seqno, mem.va ? *(volatile uint32_t *)mem.va : 0, gpu_rd(0x1c4) & (RB_DWORDS - 1),
++	    wptr % RB_DWORDS, gpu_rd(0x30), gpu_rd(0x1f7), gpu_rd(0x45c), gpu_rd(0x45f), gpu_rd(0x458), gpu_rd(0x459));
++#else
+ 	uint64_t ib1 = gpu_rd(0x928) | ((uint64_t)gpu_rd(0x929) << 32);
+ 	IOLog("TopazGPU: %s: fence %u done %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x IB1 %llx rem %u\n", why,
+ 	    seqno, mem.va ? *(volatile uint32_t *)mem.va : 0, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210),
+ 	    gpu_rd(0x821), ib1, gpu_rd(0x92A));
++#endif
+ 	smmu_fault(why);
+ }
+ 
+ void
+ redwood_gpu_stop(void)
+ {
++#if defined(SLA_GIC_V2)
++	if (ready) {
++		gpu_wr(0x1f6, (1u << 27) | (1u << 28));    /* CP_ME_CNTL: halt ME and PFP (adreno_a3xx_snapshot) */
++	}
++#else
+ 	if (ready) {
+ 		gpu_wr(0x808, 0);
+ 	}
++#endif
+ 	ready = false;
+ }
+ 
+@@ -1205,7 +1758,11 @@
+ 	}
+ 	ready = true;
+ 	RedwoodGPUStart();
++#if defined(SLA_GIC_V2)
++	IOLog("TopazGPU: SLA Adreno 308 ready, RedwoodGPU published\n");
++#else
+ 	IOLog("TopazGPU: Adreno 610 ready, RedwoodGPU published\n");
++#endif
+ }
+ 
+ void
+@@ -1217,11 +1774,18 @@
+ 	if (!PE_parse_boot_argn("gpu", &on, sizeof(on)) || on == 0 || hw_lock != NULL) {
+ 		return;
+ 	}
++#if defined(SLA_GIC_V2)
++	gpu_identity = 1;                                       /* SMMU bypass: GPU VA = PA */
++	gpu_midmem = 1;                                         /* kernel RAM is below 4 GiB */
++	core_mhz = 400;                                         /* gfx3d_clk_src = GPLL0/2 */
++	(void)mhz;
++#else
+ 	(void)PE_parse_boot_argn("gpu_identity", &gpu_identity, sizeof(gpu_identity));
+ 	(void)PE_parse_boot_argn("gpu_midmem", &gpu_midmem, sizeof(gpu_midmem));
+ 	if (PE_parse_boot_argn("gpu_mhz", &mhz, sizeof(mhz)) && mhz >= 300) {
+ 		core_mhz = mhz;                                 /* (checked against the OPP table in power_up) */
+ 	}
++#endif
+ 	hw_lock = IOLockAlloc();
+ 	if (kernel_thread_start(topaz_adreno_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
