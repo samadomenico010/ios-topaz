@@ -1,0 +1,410 @@
+From: topaz
+Subject: [PATCH] sla: 16 MB GPU pool with subrange descriptors, lock, and zombie surface fix
+
+The 12 MB chunks packed only three 720x1280 surfaces each (63/64 KiB units) and
+fragmented a 10 MB texture plus a 4 MB buffer; the 288 MB pool filled after ~72
+surfaces. Grow the SLA pool to 30 x 16 MB (480 MB) early, up to 48 chunks on
+demand, and protect its free list with an IOLock because gemNew/free and surface
+create/free run on different threads.
+
+Return IOSubMemoryDescriptor subranges of the chunk IOBufferMemoryDescriptors
+instead of IOMemoryDescriptor::withAddressRange over kernel-managed pages (the
+latter logged ~2000 debug-kernel backtraces), and keep gpuPool mappings
+write-combined explicitly. Add a midmem fallback in gemNew if the pool is empty.
+
+Fix SweetSurfaceRef zombies: trapRelease kept the whole SweetSurface (and its
+pool memory) referenced until the 256-entry zombie queue evicted it, pinning
+up to 1 GB of released surfaces. Keep only the state page mapping alive; drop
+the surface reference immediately so its pool memory is freed when its last
+user goes away.
+
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index d84b247..0b472b0 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -819,8 +819,34 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		uint64_t pa = topaz_gpu_pool_alloc(size, &va);
+ 
+ 		if (pa == 0) {
+-			IOLog("RedwoodGPU: the GPU pool has no %llu bytes left\n", size);
++			static uint32_t no_pool;
++			if (no_pool++ < 16) {
++				IOLog("RedwoodGPU: the GPU pool has no %llu bytes left\n", size);
++			}
++#if defined(SLA_GIC_V2)
++			/* keep userland alive (and log the cause once) if the pool ever runs out */
++			IOBufferMemoryDescriptor * low = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++			    (vm_size_t) size, 0x00000000fffff000ull);
++			if (low == NULL) {
++				return kIOReturnNoMemory;
++			}
++			IOLockLock(gGPULock);
++			b = newBuffer(low, 0, size, request->flags, &request->handle);
++			if (b != NULL) {
++				b->memory = low;
++				b->kernel = (uint8_t *) low->getBytesNoCopy();
++				gGPUStat.made++;
++			}
++			IOLockUnlock(gGPULock);
++			if (b == NULL) {
++				low->release();
++				return kIOReturnNoMemory;
++			}
++			return kIOReturnSuccess;
++#else
+ 			return kIOReturnNoMemory;
++#endif
+ 		}
+ 		bzero(va, (size_t) size);
+ 		IOMemoryDescriptor * pm = topaz_gpu_pool_md(pa, size);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index be2441c..f42d10f 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -406,7 +406,7 @@ SweetSurface::kernelAddress()
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(scanoutPhys || wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
++		kernelMap = memory->map(gpuPool ? kIOMapWriteCombineCache : (scanoutPhys || wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache));
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -753,10 +753,11 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      released_id;  /* id for the zombie log after surface is let go */
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view */
+ 	bool          released;     /* released: only its state page stays mapped (fZombies) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { released_id = 0; detached = false; released = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+@@ -767,12 +768,13 @@ SweetSurfaceRef::free()
+ {
+ 	/* topaz debug: which views go away, where their state pages were (match a crash address) */
+ 	static uint32_t dropped;
+-	if (state != NULL && surface != NULL && dropped < 4000) {
++	if (state != NULL && (surface != NULL || released) && dropped < 4000) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		if (strcmp(name, "backboardd") == 0) {
+ 			dropped++;
+-			IOLog("SSDROP %s id %u state %#llx data %#llx count %u detached %d\n", name, surface->id,
++			IOLog("SSDROP %s id %u state %#llx data %#llx count %u detached %d\n", name,
++			    surface != NULL ? surface->id : released_id,
+ 			    (unsigned long long)state->getAddress(), data ? (unsigned long long)data->getAddress() : 0ULL, count, detached);
+ 		}
+ 	}
+@@ -1162,7 +1164,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			s->memory = md;
+ 			s->gpuPool = true;
+ 			s->scanoutPhys = pa;
++#if defined(SLA_GIC_V2)
++			s->mapCache = kIOMapWriteCombineCache;
++#else
+ 			s->mapCache = kIOMapDefaultCache;       /* (the descriptor says write-combined) */
++#endif
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}
+@@ -1942,7 +1948,18 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		 * their page (16 KB each), the oldest goes first.
+ 		 */
+ 		OSSafeReleaseNULL(ref->data);
+-		sweet_surface_put(ref->surface);
++		/*
++		 * Keep only the state page mapped as a zombie. Do not hold the surface (and
++		 * its pool memory) until the zombie is evicted: the last 256 released
++		 * surfaces pinned ~1 GB of pool memory, exhausting it after ~72 releases.
++		 */
++		if (ref->surface != NULL) {
++			uint32_t sid = ref->surface->id;
++			sweet_surface_put(ref->surface);
++			ref->surface->release();
++			ref->surface = NULL;
++			ref->released_id = sid;
++		}
+ 		ref->released = true;
+ 		ref->detached = false;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 2f25925..c6a88fb 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -27,6 +27,7 @@
+  */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOSubMemoryDescriptor.h>
+ #include <IOKit/IOLocks.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
+@@ -274,6 +275,10 @@ range_alloc(void *table, unsigned *count, uint64_t size)
+ }
+ #endif
+ 
++#if defined(SLA_GIC_V2)
++static IOMemoryDescriptor *sla_pool_md(uint64_t pa, uint64_t size);
++#endif
++
+ /*
+  * A descriptor for pool memory. The cache mode goes into the descriptor itself:
+  * for a task other than the kernel, physical memory is mapped through a device
+@@ -286,8 +291,14 @@ extern "C" IOMemoryDescriptor *topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+ IOMemoryDescriptor *
+ topaz_gpu_pool_md(uint64_t pa, uint64_t size)
+ {
++#if defined(SLA_GIC_V2)
++	/* SLA pool chunks are IOBufferMemoryDescriptors: a subrange avoids a physical
++	 * descriptor over kernel-managed pages (debug-kernel backtrace spam). */
++	return sla_pool_md(pa, size);
++#else
+ 	return IOMemoryDescriptor::withAddressRange(pa, size,
+ 	           kIODirectionInOut | (kIOWriteCombineCache << kIOMemoryBufferCacheShift), TASK_NULL);
++#endif
+ }
+ 
+ #if defined(SLA_GIC_V2)
+@@ -295,17 +306,23 @@ topaz_gpu_pool_md(uint64_t pa, uint64_t size)
+  * SLA has no raw physical window (0x90000000 is the display splash region and all
+  * kernel RAM is below 4 GiB). Reserve physically contiguous IOBufferMemoryDescriptors
+  * early, before the system fragments low RAM, and sub-allocate 64 KiB aligned ranges
+- * from them. Both Mesa's gemNew() buffers (1/4/10 MB) and the window server's /
++ * from them. Both Mesa's gemNew() buffers (1/4/10 MB etc.) and the window server's /
+  * SpringBoard's screen-sized IOSurfaces come from this one pool.
++ *
++ * 16 MB chunks hold a 10 MB texture plus a 4 MB buffer, or four 720x1280 surfaces
++ * (each 63 x 64 KiB), without the 12 MB chunk fragmentation. The free list is
++ * protected because gemNew/free and surface create/free run on different threads.
+  */
+-#define SLA_POOL_CHUNK_SIZE     (12u << 20)     /* 10 MB Mesa textures and 720x1280 surfaces fit */
+-#define SLA_POOL_CHUNKS         24              /* 288 MB reserved early */
++#define SLA_POOL_CHUNK_SIZE     (16u << 20)
++#define SLA_POOL_INITIAL        30              /* 480 MB reserved early */
++#define SLA_POOL_CHUNKS         48              /* grow on demand up to 768 MB */
+ #define SLA_POOL_UNIT           0x10000ull
+ struct sla_pool_chunk {
+ 	IOBufferMemoryDescriptor *md;           /* keeps the physical memory allocated */
+-	IOMemoryDescriptor *pdesc;              /* physical range descriptor (write-combined) */
++	IOMemoryDescriptor *desc;               /* whole-chunk subrange descriptor */
+ 	IOMemoryMap *map;                       /* kernel write-combined mapping */
+-	uint64_t pa, size;
++	uint64_t base;                          /* physical address of chunk base */
++	uint64_t pa, size;                      /* 64 KiB-aligned usable range */
+ 	uint8_t *va;
+ };
+ struct sla_range { uint64_t start, size; };
+@@ -313,7 +330,22 @@ static struct sla_pool_chunk sla_chunks[SLA_POOL_CHUNKS];
+ static unsigned sla_chunks_used;
+ static struct sla_range sla_free[2048];
+ static unsigned sla_free_count;
++static IOLock *sla_pool_lock;
++static bool sla_pool_grow_failed;
+ 
++static IOLock *
++sla_pool_lock_get(void)
++{
++	if (sla_pool_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (lock != NULL && !OSCompareAndSwapPtr(NULL, lock, &sla_pool_lock)) {
++			IOLockFree(lock);
++		}
++	}
++	return sla_pool_lock;
++}
++
++/* Callers hold sla_pool_lock. */
+ static void
+ sla_range_free(uint64_t address, uint64_t size)
+ {
+@@ -340,6 +372,7 @@ sla_range_free(uint64_t address, uint64_t size)
+ 	sla_free_count = count;
+ }
+ 
++/* Callers hold sla_pool_lock. */
+ static uint64_t
+ sla_range_alloc(uint64_t size)
+ {
+@@ -361,6 +394,7 @@ sla_range_alloc(uint64_t size)
+ 	return 0;
+ }
+ 
++/* Callers hold sla_pool_lock. */
+ static struct sla_pool_chunk *
+ sla_chunk_of(uint64_t pa, uint64_t size)
+ {
+@@ -372,13 +406,16 @@ sla_chunk_of(uint64_t pa, uint64_t size)
+ 	return NULL;
+ }
+ 
+-extern "C" void topaz_gpu_pool_fill(void);
+-void
+-topaz_gpu_pool_fill(void)
++/* Callers hold sla_pool_lock. */
++static bool
++sla_pool_fill_locked(unsigned target)
+ {
+ 	unsigned before = sla_chunks_used;
+ 
+-	while (sla_chunks_used < SLA_POOL_CHUNKS) {
++	if (target > SLA_POOL_CHUNKS) {
++		target = SLA_POOL_CHUNKS;
++	}
++	while (sla_chunks_used < target) {
+ 		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+ 		    SLA_POOL_CHUNK_SIZE, 0x00000000fffff000ull);
+@@ -397,17 +434,18 @@ topaz_gpu_pool_fill(void)
+ 			md->release();
+ 			break;
+ 		}
+-		IOMemoryDescriptor *pdesc = topaz_gpu_pool_md(pa, SLA_POOL_CHUNK_SIZE);
+-		IOMemoryMap *map = pdesc != NULL ? pdesc->map(kIOMapWriteCombineCache) : NULL;
++		IOMemoryDescriptor *desc = IOSubMemoryDescriptor::withSubRange(md, 0, SLA_POOL_CHUNK_SIZE, kIODirectionInOut);
++		IOMemoryMap *map = desc != NULL ? desc->map(kIOMapWriteCombineCache) : NULL;
+ 		if (map == NULL) {
+-			OSSafeReleaseNULL(pdesc);
++			OSSafeReleaseNULL(desc);
+ 			md->release();
+ 			break;
+ 		}
+ 		struct sla_pool_chunk *c = &sla_chunks[sla_chunks_used++];
+ 		c->md = md;
+-		c->pdesc = pdesc;
++		c->desc = desc;
+ 		c->map = map;
++		c->base = pa;
+ 		c->pa = pa + ajust;
+ 		c->size = use;
+ 		c->va = (uint8_t *)map->getVirtualAddress() + ajust;
+@@ -417,6 +455,39 @@ topaz_gpu_pool_fill(void)
+ 		IOLog("RedwoodGPU: SLA GPU pool %u x %u MB = %u MB contiguous\n", sla_chunks_used,
+ 		    SLA_POOL_CHUNK_SIZE >> 20, (sla_chunks_used * SLA_POOL_CHUNK_SIZE) >> 20);
+ 	}
++	return sla_chunks_used != before;
++}
++
++static IOMemoryDescriptor *
++sla_pool_md(uint64_t pa, uint64_t size)
++{
++	IOMemoryDescriptor *desc = NULL;
++	IOLock *lock = sla_pool_lock_get();
++
++	if (lock == NULL || pa == 0 || size == 0) {
++		return NULL;
++	}
++	IOLockLock(lock);
++	struct sla_pool_chunk *c = sla_chunk_of(pa, size);
++	if (c != NULL) {
++		desc = IOSubMemoryDescriptor::withSubRange(c->md, pa - c->base, size, kIODirectionInOut);
++	}
++	IOLockUnlock(lock);
++	return desc;
++}
++
++extern "C" void topaz_gpu_pool_fill(void);
++void
++topaz_gpu_pool_fill(void)
++{
++	IOLock *lock = sla_pool_lock_get();
++
++	if (lock == NULL) {
++		return;
++	}
++	IOLockLock(lock);
++	(void)sla_pool_fill_locked(SLA_POOL_INITIAL);
++	IOLockUnlock(lock);
+ }
+ #endif
+ 
+@@ -439,38 +510,52 @@ uint64_t
+ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ {
+ #if defined(SLA_GIC_V2)
+-	uint64_t pa;
++	uint64_t pa = 0;
++	struct sla_pool_chunk *c = NULL;
++	IOLock *lock;
+ 
++	if (va != NULL) {
++		*va = NULL;
++	}
+ 	size = (size + SLA_POOL_UNIT - 1) & ~(SLA_POOL_UNIT - 1);
+ 	if (size == 0 || size > SLA_POOL_CHUNK_SIZE) {
+-		if (va != NULL) {
+-			*va = NULL;
+-		}
+ 		return 0;
+ 	}
+ 	if (sla_chunks_used == 0) {
+ 		topaz_gpu_pool_fill();
+ 	}
+-	pa = sla_range_alloc(size);
+-	if (pa == 0 && sla_chunks_used < SLA_POOL_CHUNKS) {
+-		topaz_gpu_pool_fill();
+-		pa = sla_range_alloc(size);
++	lock = sla_pool_lock;
++	if (lock == NULL) {
++		return 0;
+ 	}
+-	if (pa == 0) {
+-		if (va != NULL) {
+-			*va = NULL;
++	IOLockLock(lock);
++	pa = sla_range_alloc(size);
++	if (pa == 0 && sla_chunks_used < SLA_POOL_CHUNKS && !sla_pool_grow_failed) {
++		if (!sla_pool_fill_locked(sla_chunks_used + 1)) {
++			sla_pool_grow_failed = true;
+ 		}
+-		return 0;
++		pa = sla_range_alloc(size);
+ 	}
+-	if (va != NULL) {
+-		struct sla_pool_chunk *c = sla_chunk_of(pa, size);
++	if (pa != 0) {
++		c = sla_chunk_of(pa, size);
+ 		if (c == NULL) {
+ 			sla_range_free(pa, size);
+-			*va = NULL;
+-			return 0;
++			pa = 0;
++		} else if (va != NULL) {
++			*va = c->va + (pa - c->pa);
++		}
++	} else {
++		static uint32_t no_room;
++		if (no_room++ < 16) {
++			uint64_t free_bytes = 0;
++			for (unsigned i = 0; i < sla_free_count; i++) {
++				free_bytes += sla_free[i].size;
++			}
++			IOLog("RedwoodGPU: SLA GPU pool has no %llu bytes left (%llu KB free in %u ranges, %u chunks)\n",
++			    size, free_bytes >> 10, sla_free_count, sla_chunks_used);
+ 		}
+-		*va = c->va + (pa - c->pa);
+ 	}
++	IOLockUnlock(lock);
+ 	return pa;
+ #else
+ 	uint64_t pa;
+@@ -525,8 +610,12 @@ pool_give_back(uint64_t pa, uint64_t size)
+ {
+ #if defined(SLA_GIC_V2)
+ 	size = (size + SLA_POOL_UNIT - 1) & ~(SLA_POOL_UNIT - 1);
+-	if (size != 0 && sla_chunk_of(pa, size) != NULL) {
+-		sla_range_free(pa, size);
++	if (size != 0 && sla_pool_lock != NULL) {
++		IOLockLock(sla_pool_lock);
++		if (sla_chunk_of(pa, size) != NULL) {
++			sla_range_free(pa, size);
++		}
++		IOLockUnlock(sla_pool_lock);
+ 	}
+ #else
+ 	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
