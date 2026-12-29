@@ -1,0 +1,40 @@
+From: topaz
+Subject: [PATCH] sla: add pdesc/map members and cached_va declaration
+
+Patch 1005's diff omitted two hunks when its base snapshot raced the edits:
+the sla_pool_chunk pdesc/map fields and the topaz_gpu_pool_cached_va extern in
+SweetSurface.cpp (replacing the stale ml_io_map_wcomb/ml_io_unmap declarations).
+Add them so 1005's chunk mapping and kernelAddress compile.
+
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ae122cd..43f8f13 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -50,8 +50,7 @@
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ extern "C" void topaz_gpu_pool_free(uint64_t pa, uint64_t size);
+ extern "C" IOMemoryDescriptor *topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+-extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+-extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++extern "C" void *topaz_gpu_pool_cached_va(uint64_t pa, uint64_t size);
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index a356038..5346b8b 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -319,9 +319,11 @@ topaz_gpu_pool_md(uint64_t pa, uint64_t size)
+ #define SLA_POOL_UNIT           0x10000ull
+ struct sla_pool_chunk {
+ 	IOBufferMemoryDescriptor *md;           /* keeps the physical memory allocated */
++	IOMemoryDescriptor *pdesc;              /* physical range, mapped WCOMB in kernel_map */
++	IOMemoryMap *map;                       /* kernel write-combined mapping */
+ 	uint64_t base;                          /* physical address of chunk base */
+ 	uint64_t pa, size;                      /* 64 KiB-aligned usable range */
+-	uint8_t *va;                            /* genuine kernel write-combined alias */
++	uint8_t *va;                            /* kernel write-combined alias */
+ };
+ struct sla_range { uint64_t start, size; };
+ static struct sla_pool_chunk sla_chunks[SLA_POOL_CHUNKS];
