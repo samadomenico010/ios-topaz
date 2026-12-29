@@ -77,7 +77,7 @@
  #define SCM_FN(svc, cmd)    (0x42000000u | ((uint32_t)(svc) << 8) | (uint32_t)(cmd))
  #define SCM_SVC_PIL         0x02
  #define PIL_INIT_IMAGE      0x01
-@@ -85,24 +127,40 @@
+@@ -85,24 +127,41 @@
  
  #define RB_BYTES            0x8000
  #define RB_DWORDS           (RB_BYTES / 4)
@@ -92,6 +92,7 @@
  #define CP_SET_SECURE_MODE  0x66
 +#define CP_TYPE2_PKT        0x80000000u
  #define CACHE_FLUSH_TS      4
++#define HLSQ_FLUSH          7
  
  #define VA_USER_START       0x01000000ull
  #define VA_KERNEL           0xF0000000ull
@@ -120,7 +121,7 @@
  static IOLock *hw_lock;
  
  struct kbuf {
-@@ -159,6 +217,7 @@
+@@ -159,6 +218,7 @@
   * reserved regions in the stock DT, not given to the kernel): a pool of it is
   * the GPU's, mapped write-combined (Normal non-cacheable: no cache upkeep).
   */
@@ -128,7 +129,7 @@
  #define GPU_POOL_BASE       0x90000000ull
  #define GPU_POOL_SIZE       0x40000000ull       /* 1 GB */
  #define GPU_POOL_UNIT       0x10000ull          /* 64 KB */
-@@ -212,6 +271,7 @@
+@@ -212,6 +272,7 @@
  	}
  	return 0;
  }
@@ -136,7 +137,7 @@
  
  /*
   * A descriptor for pool memory. The cache mode goes into the descriptor itself:
-@@ -230,7 +290,11 @@
+@@ -230,7 +291,11 @@
  }
  
  /* boot-arg gpu_midmem=1: the ADT gives the kernel RAM below 4 GiB (mkadt.py --midmem), GPU memory is the kernel's */
@@ -148,7 +149,7 @@
  extern "C" bool topaz_gpu_midmem(void);
  bool
  topaz_gpu_midmem(void)
-@@ -243,6 +307,14 @@
+@@ -243,6 +308,14 @@
  uint64_t
  topaz_gpu_pool_alloc(uint64_t size, void **va)
  {
@@ -163,7 +164,7 @@
  	uint64_t pa;
  
  	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
-@@ -279,6 +351,7 @@
+@@ -279,6 +352,7 @@
  		*va = gpu_chunk_va[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
  	}
  	return pa;
@@ -171,7 +172,7 @@
  }
  
  static void pool_give_back(uint64_t pa, uint64_t size);
-@@ -292,10 +365,15 @@
+@@ -292,10 +366,15 @@
  static void
  pool_give_back(uint64_t pa, uint64_t size)
  {
@@ -187,7 +188,7 @@
  }
  /* boot-arg gpu_identity (default 1): the SMMU passes addresses through (TopazGpuW G1), GPU VA = PA */
  static uint32_t gpu_identity = 1;
-@@ -368,6 +446,7 @@
+@@ -368,6 +447,7 @@
   * f = 19.2 MHz * (L + alpha / 2^16) at the stock OPPs. The GX voltage corner is not voted (RPM):
   * high rates run on whatever the bootloader left and may hang (gpu_mhz is opt-in).
   */
@@ -195,7 +196,7 @@
  #define ZP_MODE        0x00
  #define ZP_L           0x04
  #define ZP_ALPHA       0x08
-@@ -531,6 +610,113 @@
+@@ -531,6 +611,113 @@
  	branch_on(gpucc, 0x1060, "gpucc_gx_cxo");
  	return true;
  }
@@ -309,7 +310,7 @@
  
  /* ---------------------------------------------------------------- TrustZone: the zap shader */
  
-@@ -565,6 +751,7 @@
+@@ -565,6 +752,7 @@
  	return args[0];
  }
  
@@ -317,7 +318,7 @@
  static bool
  zap_load(void)
  {
-@@ -639,6 +826,7 @@
+@@ -639,6 +827,7 @@
  	OSSafeReleaseNULL(meta.md);
  	return ok;
  }
@@ -325,7 +326,7 @@
  
  /* ---------------------------------------------------------------- SMMU stage-1 tables (4 KB granule) */
  
-@@ -729,13 +917,60 @@
+@@ -729,13 +918,60 @@
  static void
  smmu_fault(const char *tag)
  {
@@ -386,7 +387,7 @@
  	IOLog("TopazGPU: smmu: tables\n");
  	if (l1.va == NULL && !table_alloc(&l1)) {
  		return false;
-@@ -759,6 +994,7 @@
+@@ -759,6 +995,7 @@
  	    rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20), rd(smmu, SMMU_CB0), rd(smmu, SMMU_CB0 + 0x30),
  	    rd(smmu, SMMU_CB0 + 0x10), rd(smmu, 0x20), rd(smmu, 0x28), rd(smmu, 0x0), gpu_identity ? " (identity)" : "");
  	return true;
@@ -394,7 +395,7 @@
  }
  
  static bool
-@@ -850,6 +1086,12 @@
+@@ -850,6 +1087,12 @@
  	return 0x70000000u | cnt | (par(cnt) << 15) | ((op & 0x7F) << 16) | (par(op) << 23);
  }
  
@@ -407,7 +408,7 @@
  static void
  emit(uint32_t v)
  {
-@@ -861,13 +1103,21 @@
+@@ -861,13 +1104,21 @@
  kick(void)
  {
  	sweet_dcache_clean((vm_offset_t)ring.va, RB_BYTES);
@@ -429,7 +430,7 @@
  	return (r + RB_DWORDS - w - 1) % RB_DWORDS;
  }
  
-@@ -875,17 +1125,28 @@
+@@ -875,17 +1126,28 @@
  ring_idle(uint32_t ms)
  {
  	for (uint32_t i = 0; i < ms * 100; i++) {
@@ -458,7 +459,7 @@
  static const uint32_t a612_hwcg[][2] = {        /* Linux a6xx_catalog.c a612_hwcg (a610 uses it) */
  	{ 0x000B0, 0x22222222 }, { 0x000B4, 0x02222220 }, { 0x000B8, 0x00000081 }, { 0x000BC, 0x0000f3cf },
  	{ 0x000C0, 0x22222222 }, { 0x000C4, 0x22222222 }, { 0x000C8, 0x22222222 }, { 0x000CC, 0x00022222 },
-@@ -1000,15 +1261,221 @@
+@@ -1000,15 +1262,221 @@
  	IOLog("TopazGPU: CP up (ME_INIT, SET_SECURE_MODE 0), core %u MHz\n", core_mhz);
  	return true;
  }
@@ -680,7 +681,7 @@
  		IOLog("TopazGPU: map failed\n");
  		return false;
  	}
-@@ -1017,8 +1484,13 @@
+@@ -1017,8 +1485,13 @@
  	if (!power_up()) {
  		return false;
  	}
@@ -694,7 +695,7 @@
  }
  
  /* ---------------------------------------------------------------- the interface RedwoodGPU.cpp uses */
-@@ -1032,6 +1504,25 @@
+@@ -1032,6 +1505,25 @@
  bool
  redwood_gpu_parameter(uint32_t which, uint64_t *value)
  {
@@ -704,7 +705,7 @@
 +	case 0x02: *value = GMEM_SIZE; return true;             /* GMEM_SIZE: 128 KiB */
 +	case 0x03: *value = 0x03000620; return true;            /* CHIP_ID: A306A */
 +	case 0x04: *value = core_mhz * 1000000ull; return true; /* MAX_FREQ */
-+	case 0x05: *value = 0; return true;                     /* TIMESTAMP: no verified A3xx source */
++	/* 0x05 TIMESTAMP: not implemented, so Mesa uses CPU time instead of a dead 0 counter */
 +	case 0x06: *value = GMEM_BASE; return true;             /* GMEM_BASE: UCHE GMEM at 0x100000 */
 +	case 0x07: *value = 1; return true;                     /* PRIORITIES */
 +	case 0x08: case 0x09: case 0x0a: case 0x11:             /* PP_PGTABLE FAULTS SUSPENDS RAYTRACING */
@@ -720,7 +721,7 @@
  	switch (which) {
  	case 0x01: *value = 610; return true;                   /* GPU_ID */
  	case 0x02: *value = GMEM_SIZE; return true;             /* GMEM_SIZE */
-@@ -1051,8 +1542,8 @@
+@@ -1051,8 +1543,8 @@
  	default:
  		return false;                                   /* VA_START/VA_SIZE: addresses are ours to give */
  	}
@@ -730,12 +731,13 @@
  bool
  redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
  {
-@@ -1124,6 +1615,53 @@
+@@ -1124,6 +1616,59 @@
  uint32_t
  redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
  {
 +#if defined(SLA_GIC_V2)
-+	uint32_t total = 3 * count + 5, at, skip = 0, need;
++	/* mainline a3xx_submit(): each IB followed by CP_TYPE2 (NOP), then HLSQ_FLUSH + WFI before the fence */
++	uint32_t total = 4 * count + 9, at, skip = 0, need;
 +
 +	if (!ready) {
 +		return 0;
@@ -767,7 +769,12 @@
 +		emit(pkt3(CP_INDIRECT_BUFFER_PFD, 2));  /* legacy: 32-bit addr, dword count */
 +		emit((uint32_t)addresses[i]);
 +		emit(words[i]);
++		emit(CP_TYPE2_PKT);                     /* NOP after the IB, as mainline a3xx_submit does */
 +	}
++	emit(pkt3(CP_EVENT_WRITE, 1));                  /* HLSQ_FLUSH: drain lazy HLSQ updates before the fence */
++	emit(HLSQ_FLUSH);
++	emit(pkt3(CP_WAIT_FOR_IDLE, 1));                /* wait for the draw pipeline before CACHE_FLUSH_TS */
++	emit(0);
 +	if (++seqno == 0) {
 +		seqno = 1;
 +	}
@@ -784,7 +791,7 @@
  	uint32_t need = 4 * count + 5;
  
  	if (!ready) {
-@@ -1155,24 +1693,39 @@
+@@ -1155,24 +1700,39 @@
  	kick();
  	IOLockUnlock(hw_lock);
  	return fence;
@@ -825,7 +832,7 @@
  	ready = false;
  }
  
-@@ -1205,7 +1758,11 @@
+@@ -1205,7 +1765,11 @@
  	}
  	ready = true;
  	RedwoodGPUStart();
@@ -837,7 +844,7 @@
  }
  
  void
-@@ -1217,11 +1774,18 @@
+@@ -1217,11 +1781,18 @@
  	if (!PE_parse_boot_argn("gpu", &on, sizeof(on)) || on == 0 || hw_lock != NULL) {
  		return;
  	}

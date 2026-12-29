@@ -249,7 +249,6 @@
     }
  }
  
-Только в b2/src/gallium/frontends/osmesa: osmesa.c.orig
 --- a/src/gallium/targets/osmesa/meson.build
 +++ b/src/gallium/targets/osmesa/meson.build
 @@ -39,6 +39,7 @@
