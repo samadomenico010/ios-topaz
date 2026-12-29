@@ -1,0 +1,56 @@
+From: topaz
+Subject: [PATCH] sla: keep panel framebuffer WCOMB (revert cached panel mapping)
+
+1009 faulted (SLA FAULT) on the first present, before any SWEET FB swap line.
+The new cached panel mapping mapped the display-reserved physical range
+0x90001000 (not kernel-managed RAM) and ran dcache clean on it (flushPanel),
+which is not safe for that mapping. Restore the WCOMB panel mapping and volatile
+packed writes (known-good through 1008). Keep the cached GPU-pool surface read
+and nonblocking SwapEnd/hold/timing changes.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1be8e83..4861836 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -353,11 +353,12 @@ AppleCLCD::start(IOService *provider)
+ 		IOMemoryDescriptor *pm = IOMemoryDescriptor::withPhysicalAddress(fPhys,
+ 		    round_page((uint64_t)fRowBytes * fHeight), kIODirectionInOut);
+ 		/*
+-		 * Kernel writes go through a cached mapping and are cleaned before the
+-		 * MDP scans them. A WCOMB mapping made flushPanel() write 2.7 MB
+-		 * uncached per frame (~100 ms).
++		 * Keep the panel framebuffer WCOMB: mapping this display-reserved
++		 * physical range (0x90001000, below kernel RAM) as normal cacheable
++		 * memory faulted on first flushPanel write (SLA FAULT). Only the GPU
++		 * pool chunks are safe to map cached for CPU reads.
+ 		 */
+-		fPanelMap = pm != NULL ? pm->map(kIOMapDefaultCache) : NULL;
++		fPanelMap = pm != NULL ? pm->map(kIOMapWriteCombineCache) : NULL;
+ 		OSSafeReleaseNULL(pm);
+ 		fPanel = fPanelMap != NULL ? (uintptr_t)fPanelMap->getVirtualAddress() : 0;
+ 		fPanelRowBytes = fRowBytes;
+@@ -1384,7 +1385,7 @@ AppleCLCD::flushPanel(const uint8_t *src)
+ 	}
+ 	for (uint32_t y = 0; y < fHeight; y++) {
+ 		const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * fRowBytes);
+-		uint32_t *d = (uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+ 		uint32_t x = 0;
+ 		for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
+ 			uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
+@@ -1393,14 +1394,13 @@ AppleCLCD::flushPanel(const uint8_t *src)
+ 			d[1] = p1 >> 8 | p2 << 16;
+ 			d[2] = p2 >> 16 | p3 << 8;
+ 		}
+-		uint8_t *db = (uint8_t *)d;
++		volatile uint8_t *db = (volatile uint8_t *)d;
+ 		for (; x < fWidth; x++, s++) {
+ 			*db++ = (uint8_t)*s;
+ 			*db++ = (uint8_t)(*s >> 8);
+ 			*db++ = (uint8_t)(*s >> 16);
+ 		}
+ 	}
+-	sweet_dcache_clean(fPanel, (unsigned)((uint64_t)fPanelRowBytes * fHeight));
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ #endif
