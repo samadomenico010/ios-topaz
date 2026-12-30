@@ -1,0 +1,109 @@
+From: topaz
+Subject: [PATCH] sla: truly cached GPU-pool alias + 32-bit panel pack (speed)
+
+Two causes of the ~73 ms/frame present on SLA:
+- 1012 mapped the cached pool alias with kIOMapDefaultCache on a physical
+  descriptor with no cache bits in the descriptor; physical memory that the
+  kernel does not manage maps as uncached Device memory, so present() read the
+  3.7 MB surface uncached (~70 ms). Put kIOCopybackCache in the descriptor and
+  map with kIOMapCopybackCache (as ios-redfin 0978 does), making the alias
+  genuinely write-back cached; existing sweet_dcache_flush before/after reads
+  and sweet_dcache_clean after CPU zeroing still maintain coherence.
+- 1011's 64-bit packed flushPanel path is slower than 1010's 32-bit volatile
+  4-pixel path on SLA write-combined panel memory (73 ms vs ~30 ms). Revert
+  flushPanel to the 32-bit loop, keeping the srcStride parameter so present()
+  still packs a GPU surface directly without the fPixels copy.
+
+---
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -464,8 +464,8 @@
+ 		 * before present reads and written back after CPU zeroing.
+ 		 */
+ 		IOMemoryDescriptor *cdesc = IOMemoryDescriptor::withAddressRange(pa, SLA_POOL_CHUNK_SIZE,
+-		    kIODirectionInOut, TASK_NULL);
+-		IOMemoryMap *cmap = cdesc != NULL ? cdesc->map(kIOMapDefaultCache) : NULL;
++		    kIODirectionInOut | (kIOCopybackCache << kIOMemoryBufferCacheShift), TASK_NULL);
++		IOMemoryMap *cmap = cdesc != NULL ? cdesc->map(kIOMapCopybackCache) : NULL;
+ 		uint8_t *cached = cmap != NULL ? (uint8_t *)cmap->getVirtualAddress() : NULL;
+ 		if (cached != NULL) {
+ 			sweet_dcache_flush((vm_offset_t)cached, SLA_POOL_CHUNK_SIZE);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1387,52 +1387,29 @@
+ 	if (src == NULL || fPanel == 0) {
+ 		return;
+ 	}
+-	if ((fPanel & 7) == 0 && (fPanelRowBytes & 7) == 0) {
+-		/* eight pixels into three 64-bit write-combined stores: half the store traffic */
+-		for (uint32_t y = 0; y < fHeight; y++) {
+-			const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * srcStride);
+-			volatile uint64_t *d = (volatile uint64_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+-			uint32_t x = 0;
+-
+-			for (; x + 8 <= fWidth; x += 8, s += 8, d += 3) {
+-				uint64_t q0 = s[0] & 0xffffffull, q1 = s[1] & 0xffffffull;
+-				uint64_t q2 = s[2] & 0xffffffull, q3 = s[3] & 0xffffffull;
+-				uint64_t q4 = s[4] & 0xffffffull, q5 = s[5] & 0xffffffull;
+-				uint64_t q6 = s[6] & 0xffffffull, q7 = s[7] & 0xffffffull;
+-
+-				d[0] = q0 | (q1 << 24) | (q2 << 48);
+-				d[1] = (q2 >> 16) | (q3 << 8) | (q4 << 32) | ((q5 & 0xff) << 56);
+-				d[2] = (q5 >> 8) | (q6 << 16) | (q7 << 40);
+-			}
+-			if (x < fWidth) {
+-				volatile uint8_t *db = (volatile uint8_t *)(fPanel + (uint64_t)y * fPanelRowBytes + (uint64_t)x * 3);
+-
+-				for (; x < fWidth; x++, s++) {
+-					*db++ = (uint8_t)*s;
+-					*db++ = (uint8_t)(*s >> 8);
+-					*db++ = (uint8_t)(*s >> 16);
+-				}
+-			}
++	/*
++	 * 32-bit volatile stores are faster than the 64-bit packed path on SLA
++	 * write-combined panel memory (1011's 64-bit packed path measured ~73 ms
++	 * a frame; the 1010 32-bit loop ~30 ms). Keep the 4-pixel loop and pass
++	 * the source's own stride so present() can still pack a GPU surface
++	 * directly.
++	 */
++	for (uint32_t y = 0; y < fHeight; y++) {
++		const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * srcStride);
++		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++		uint32_t x = 0;
++		for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
++			uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
++			uint32_t p2 = s[2] & 0xffffff, p3 = s[3] & 0xffffff;
++			d[0] = p0 | p1 << 24;
++			d[1] = p1 >> 8 | p2 << 16;
++			d[2] = p2 >> 16 | p3 << 8;
+ 		}
+-	} else {
+-		for (uint32_t y = 0; y < fHeight; y++) {
+-			const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * srcStride);
+-			volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+-			uint32_t x = 0;
+-
+-			for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
+-				uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
+-				uint32_t p2 = s[2] & 0xffffff, p3 = s[3] & 0xffffff;
+-				d[0] = p0 | p1 << 24;
+-				d[1] = p1 >> 8 | p2 << 16;
+-				d[2] = p2 >> 16 | p3 << 8;
+-			}
+-			volatile uint8_t *db = (volatile uint8_t *)d;
+-			for (; x < fWidth; x++, s++) {
+-				*db++ = (uint8_t)*s;
+-				*db++ = (uint8_t)(*s >> 8);
+-				*db++ = (uint8_t)(*s >> 16);
+-			}
++		volatile uint8_t *db = (volatile uint8_t *)d;
++		for (; x < fWidth; x++, s++) {
++			*db++ = (uint8_t)*s;
++			*db++ = (uint8_t)(*s >> 8);
++			*db++ = (uint8_t)(*s >> 16);
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
