@@ -251,8 +251,9 @@ struct eagl {
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
 	GLuint writer;                  /* ... and one to copy a frame into its surface with (blit_targets) */
 	GLuint program;                 /* the one in use, as CoreAnimation has it */
-	GLuint plain, lookup;           /* programs of ours for when that is none (plain_draw_begin()) */
+	GLuint plain, lookup, lookup_reverse;   /* programs of ours for when that is none (plain_draw_begin()) */
 	GLint plain_matrix, plain_textured, lookup_matrix;
+	GLint lookup_reverse_matrix, lookup_reverse_table, lookup_reverse_behind;
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
 	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
@@ -1678,6 +1679,31 @@ static const char table_fragment[] =
     "  mediump float opacity = over.a + under.a * (1. - over.a);\n"
     "  result = vec4(clamp(both + over.rgb * (1. - under.a) + under.rgb * (1. - over.a), 0., opacity), opacity);\n"
     "}\n";
+/*
+ * iOS 12 CoreAnimation binds the home indicator's 1-row lookup table on texture unit 0
+ * and what is behind it on unit 1 (the reverse of the iOS 16 order the shader above
+ * takes). Same arithmetic, samplers named for their units.
+ */
+static const char table_reverse_fragment[] =
+    "#version 300 es\n"
+    "uniform lowp sampler2D table0;\n"
+    "uniform lowp sampler2D behind1;\n"
+    "in lowp vec4 color;\n"
+    "in highp vec2 texcoord;\n"
+    "out lowp vec4 result;\n"
+    "const mediump float white = .284, amount = 1., overlay = .31;\n"
+    "void main() {\n"
+    "  mediump vec4 behind = texture(behind1, texcoord / vec2(textureSize(behind1, 0)));\n"
+    "  mediump vec4 entry = texture(table0, vec2(dot(behind.rgb, vec3(.2125, .7154, .0721)), .5));\n"
+    "  mediump vec4 bar = clamp(entry + vec4(vec3(white), 1.), 0., 1.) * amount;\n"
+    "  mediump vec4 under = behind * (1. - bar.a) + bar;\n"
+    "  mediump vec4 over = under * overlay;\n"
+    "  mediump vec3 dark = 2. * under.rgb * over.rgb;\n"
+    "  mediump vec3 light = over.a * under.a - 2. * (under.a - under.rgb) * (over.a - over.rgb);\n"
+    "  mediump vec3 both = mix(dark, light, step(under.a * .5, under.rgb));\n"
+    "  mediump float opacity = over.a + under.a * (1. - over.a);\n"
+    "  result = vec4(clamp(both + over.rgb * (1. - under.a) + under.rgb * (1. - over.a), 0., opacity), opacity);\n"
+    "}\n";
 
 /*
  * Two more are told apart by the "function" itself, which CoreAnimation's context has in a known
@@ -2832,7 +2858,8 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static uint8_t said[90];
 	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;      /* (90: not known yet) */
-	GLint rows = 0;
+	GLint rows0 = 0, rows1 = 0;
+	int table_on = 0;               /* 0 none, 1 table on unit 1 (behind unit 0), 2 table on unit 0 (behind unit 1) */
 	GLuint program;
 
 	if (e->program == 0) {
@@ -2962,12 +2989,23 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		return true;
 	}
-	if (e->bound[0] != 0 && e->bound[1] != 0) {
+	if (e->bound[0] != 0) {
+		glActiveTexture(GL_TEXTURE0);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows0);
+	}
+	if (e->bound[1] != 0) {
 		glActiveTexture(GL_TEXTURE0 + 1);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows1);
+	}
+	if (e->bound[0] != 0 || e->bound[1] != 0) {
 		glActiveTexture(GL_TEXTURE0 + e->unit);
 	}
-	if (rows == 1) {
+	if (e->bound[0] != 0 && e->bound[1] != 0 && rows1 == 1 && rows0 != 1) {
+		table_on = 1;
+	} else if (e->bound[0] != 0 && e->bound[1] != 0 && rows0 == 1 && rows1 != 1) {
+		table_on = 2;
+	}
+	if (table_on == 1) {
 		if (e->lookup == 0) {
 			e->lookup = plain_program(table_fragment, "through a table");
 			e->lookup_matrix = glGetUniformLocation(e->lookup, "vertex_matrix");
@@ -2975,6 +3013,17 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			glUniform1i(glGetUniformLocation(e->lookup, "table"), 1);
 		}
 		program = e->lookup;
+	} else if (table_on == 2) {
+		if (e->lookup_reverse == 0) {
+			e->lookup_reverse = plain_program(table_reverse_fragment, "through a table (table on unit 0)");
+			e->lookup_reverse_matrix = glGetUniformLocation(e->lookup_reverse, "vertex_matrix");
+			e->lookup_reverse_table = glGetUniformLocation(e->lookup_reverse, "table0");
+			e->lookup_reverse_behind = glGetUniformLocation(e->lookup_reverse, "behind1");
+			glUseProgram(e->lookup_reverse);
+			glUniform1i(e->lookup_reverse_table, 0);
+			glUniform1i(e->lookup_reverse_behind, 1);
+		}
+		program = e->lookup_reverse;
 	} else {
 		if (e->plain == 0) {
 			e->plain = plain_program(plain_fragment, "as they are");
@@ -2983,11 +3032,14 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		program = e->plain;
 	}
-	census_draw(e, function, rows == 1 ? CENSUS_TABLE : CENSUS_PLAIN);
+	census_draw(e, function, table_on ? CENSUS_TABLE : CENSUS_PLAIN);
 	glUseProgram(program);
-	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 	if (program == e->plain) {
+		glUniformMatrix4fv(e->plain_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
+	} else {
+		glUniformMatrix4fv(program == e->lookup ? e->lookup_matrix : e->lookup_reverse_matrix, 1, 0,
+		    e->matrix != NULL ? e->matrix : identity);
 	}
 	for (GLuint i = 0; i < 3; i++) {
 		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
@@ -2995,12 +3047,27 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			glEnableVertexAttribArray(i);
 		}
 	}
-	if (eagl_tracing || e->plain_said < 4) {
+	if (eagl_tracing || e->plain_said < 8) {
 		const GLfloat *position = e->arrays[0].pointer, *where = e->arrays[2].pointer;
+		char units[320] = "";
+		size_t used = 0;
 
+		for (unsigned u = 0; u < 4 && used + 56 < sizeof(units); u++) {
+			GLint width = 0, height = 0, format = 0;
+
+			if (e->bound[u] != 0) {
+				glActiveTexture(GL_TEXTURE0 + u);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+			}
+			used += (size_t)snprintf(units + used, sizeof(units) - used, " [%u] tex %u %dx%d %#x",
+			    u, e->bound[u], width, height, (unsigned)format);
+		}
+		glActiveTexture(GL_TEXTURE0 + e->unit);
 		e->plain_said++;
-		say("redwood-gl: a draw with no program, into framebuffer %u: texture %u on the first unit%s; arrays %d %d %d; first "
-		    "corner %g %g, texture coordinates %g %g\n", e->framebuffer, e->bound[0], rows == 1 ? ", a table on the second" : "",
+		say("redwood-gl: a draw with no program, into framebuffer %u: units%s; rows 0:%d 1:%d, table_on %d; arrays %d %d %d; "
+		    "first corner %g %g, texture coordinates %g %g\n", e->framebuffer, units, rows0, rows1, table_on,
 		    enabled[0], enabled[1], enabled[2], position ? (double)position[0] : 0, position ? (double)position[1] : 0,
 		    where ? (double)where[0] : 0, where ? (double)where[1] : 0);
 	}

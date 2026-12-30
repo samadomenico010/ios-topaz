@@ -1,0 +1,315 @@
+From: topaz
+Subject: [PATCH] sla: cached pool zeroing, direct 24bpp panel pack, present stages
+
+The SLA GPU pool allocator returns the kernel write-combined alias (c->va).
+SweetSurface::create zeroed each new 720x1280 pool surface (~4 MB) through it
+with volatile 8-byte stores, and RedwoodGPU::gemNew did the same with bzero()
+for Mesa buffers. Uncached WCOMB kernel stores cost tens of milliseconds per
+surface; zero through topaz_gpu_pool_cached_va() and sweet_dcache_clean() the
+range to memory for the GPU (keep the cached alias as b->kernel for pool gem
+buffers).
+
+flushPanel() packs eight pixels into three 64-bit WCOMB stores (when panel and
+row stride are 8-byte aligned; SLA is 16-byte aligned) with the old
+four-pixel/tail path as fallback, halving uncached stores on the panel copy.
+
+In present(), a single full-screen 32-bpp gpuPool surface used to be staged in
+the 32-bpp shadow (a 3.7 MB memcpy) and then packed from there. For SLA with
+fFlip NULL, pack the surface's cached alias straight into the 24-bpp panel
+(flushPanel now takes the source row stride) and skip the shadow copy.
+
+SWEET FPS now also reports the present() stage averages (invalidate, copy,
+flush) so the remaining presentation cost is visible.
+
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 0b472b0..58d8e72 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -47,6 +47,7 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
++extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);   /* osfmk/arm/caches.c */
+ bool topaz_surface_drawn(SweetSurface * surface, uint64_t milliseconds);
+ 
+ extern "C" {
+@@ -54,6 +55,7 @@ extern "C" {
+ bool redwood_gpu_ready(void);
+ bool redwood_gpu_identity(void);
+ uint64_t topaz_gpu_pool_alloc(uint64_t size, void ** va);
++void * topaz_gpu_pool_cached_va(uint64_t pa, uint64_t size);
+ IOMemoryDescriptor * topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+ void topaz_gpu_pool_fill(void);
+ bool topaz_gpu_midmem(void);
+@@ -848,13 +850,24 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			return kIOReturnNoMemory;
+ #endif
+ 		}
+-		bzero(va, (size_t) size);
++		/*
++		 * Zero and keep the cached alias rather than the write-combined one returned by
++		 * topaz_gpu_pool_alloc(): bzero() over the WCOMB kernel mapping is uncached and
++		 * slow for multi-megabyte Mesa buffers. Clean the zeroes for the GPU.
++		 */
++		void *cached = topaz_gpu_pool_cached_va(pa, size);
++		if (cached != NULL) {
++			bzero(cached, (size_t) size);
++			sweet_dcache_clean((vm_offset_t)(uintptr_t)cached, (unsigned)size);
++		} else {
++			bzero(va, (size_t) size);
++		}
+ 		IOMemoryDescriptor * pm = topaz_gpu_pool_md(pa, size);
+ 		IOLockLock(gGPULock);
+ 		b = pm != NULL ? newBuffer(pm, 0, size, request->flags, &request->handle) : NULL;
+ 		if (b != NULL) {
+ 			b->memory = pm;
+-			b->kernel = (uint8_t *) va;
++			b->kernel = (uint8_t *)(cached != NULL ? cached : va);
+ 			gGPUStat.made++;
+ 		} else {
+ 			redwood_gpu_address_free(pa, size);     /* back to the pool */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4861836..fdbd551 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -183,7 +183,7 @@ public:
+ 	uintptr_t     fPanel = 0;
+ 	uint32_t      fPanelRowBytes = 0;
+ 	IOMemoryMap  *fPanelMap = NULL;
+-	void flushPanel(const uint8_t *src);
++	void flushPanel(const uint8_t *src, uint32_t srcStride);
+ #endif
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+@@ -641,7 +641,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			}
+ #if defined(SLA_GIC_V2)
+ 			if (fb->fPanelBpp == 3) {
+-				fb->flushPanel((const uint8_t *)fb->fPixels);
++				fb->flushPanel((const uint8_t *)fb->fPixels, fb->fRowBytes);
+ 			}
+ #endif
+ 		}
+@@ -875,6 +875,7 @@ static uint64_t sweet_fb_swap_count;
+  */
+ static uint64_t sweet_fps_wait_ns, sweet_fps_after_ns;  /* this second: latch waits, tick-to-swap */
+ static uint64_t sweet_fps_gpu_ns, sweet_fps_flip_ns;
++static uint64_t sweet_fps_inv_ns, sweet_fps_copy_ns, sweet_fps_flush_ns;  /* present() stages: invalidate, copy, panel pack */
+ static uint32_t sweet_q_drops;
+ 
+ static void
+@@ -913,12 +914,15 @@ sweet_fps_count(void)
+ 	absolutetime_to_nanoseconds(now - window, &ns);
+ 	if (ns >= 1000000000ull) {
+ 		IOLog("SWEET FPS: %u frames in %llu ms, longest gap %llu ms, %u late; a frame: %llu us in present + latch, "
+-		    "came %llu us after the tick; gpu %llu us, flip %llu us, %u queuedrops\n", frames, ns / 1000000, gap_max / 1000000,
++		    "came %llu us after the tick; gpu %llu us, flip %llu us, %u queuedrops; parts inv %llu us, copy %llu us, "
++		    "flush %llu us\n", frames, ns / 1000000, gap_max / 1000000,
+ 		    late, frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0,
+ 		    frames ? sweet_fps_gpu_ns / 1000 / frames : 0, frames ? sweet_fps_flip_ns / 1000 / frames : 0,
+-		    sweet_q_drops);
++		    sweet_q_drops, frames ? sweet_fps_inv_ns / 1000 / frames : 0, frames ? sweet_fps_copy_ns / 1000 / frames : 0,
++		    frames ? sweet_fps_flush_ns / 1000 / frames : 0);
+ 		sweet_fps_wait_ns = sweet_fps_after_ns = 0;
+ 		sweet_fps_gpu_ns = sweet_fps_flip_ns = 0;
++		sweet_fps_inv_ns = sweet_fps_copy_ns = sweet_fps_flush_ns = 0;
+ 		sweet_q_drops = 0;
+ 		window = now;
+ 		frames = late = 0;
+@@ -1369,7 +1373,7 @@ AppleCLCD::flipBack(void)
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
+ #if defined(SLA_GIC_V2)
+ 	if (fPanelBpp == 3) {
+-		flushPanel((const uint8_t *)fFlip[idx]->getBytesNoCopy());
++		flushPanel((const uint8_t *)fFlip[idx]->getBytesNoCopy(), fRowBytes);
+ 	}
+ #endif
+ 	fFlipIdx = idx;
+@@ -1378,27 +1382,57 @@ AppleCLCD::flipBack(void)
+ #if defined(SLA_GIC_V2)
+ /* 32-bpp shadow (B,G,R,X) to the 24-bpp panel (B,G,R); four pixels into three words. */
+ void
+-AppleCLCD::flushPanel(const uint8_t *src)
++AppleCLCD::flushPanel(const uint8_t *src, uint32_t srcStride)
+ {
+ 	if (src == NULL || fPanel == 0) {
+ 		return;
+ 	}
+-	for (uint32_t y = 0; y < fHeight; y++) {
+-		const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * fRowBytes);
+-		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+-		uint32_t x = 0;
+-		for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
+-			uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
+-			uint32_t p2 = s[2] & 0xffffff, p3 = s[3] & 0xffffff;
+-			d[0] = p0 | p1 << 24;
+-			d[1] = p1 >> 8 | p2 << 16;
+-			d[2] = p2 >> 16 | p3 << 8;
++	if ((fPanel & 7) == 0 && (fPanelRowBytes & 7) == 0) {
++		/* eight pixels into three 64-bit write-combined stores: half the store traffic */
++		for (uint32_t y = 0; y < fHeight; y++) {
++			const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * srcStride);
++			volatile uint64_t *d = (volatile uint64_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++			uint32_t x = 0;
++
++			for (; x + 8 <= fWidth; x += 8, s += 8, d += 3) {
++				uint64_t q0 = s[0] & 0xffffffull, q1 = s[1] & 0xffffffull;
++				uint64_t q2 = s[2] & 0xffffffull, q3 = s[3] & 0xffffffull;
++				uint64_t q4 = s[4] & 0xffffffull, q5 = s[5] & 0xffffffull;
++				uint64_t q6 = s[6] & 0xffffffull, q7 = s[7] & 0xffffffull;
++
++				d[0] = q0 | (q1 << 24) | (q2 << 48);
++				d[1] = (q2 >> 16) | (q3 << 8) | (q4 << 32) | ((q5 & 0xff) << 56);
++				d[2] = (q5 >> 8) | (q6 << 16) | (q7 << 40);
++			}
++			if (x < fWidth) {
++				volatile uint8_t *db = (volatile uint8_t *)(fPanel + (uint64_t)y * fPanelRowBytes + (uint64_t)x * 3);
++
++				for (; x < fWidth; x++, s++) {
++					*db++ = (uint8_t)*s;
++					*db++ = (uint8_t)(*s >> 8);
++					*db++ = (uint8_t)(*s >> 16);
++				}
++			}
+ 		}
+-		volatile uint8_t *db = (volatile uint8_t *)d;
+-		for (; x < fWidth; x++, s++) {
+-			*db++ = (uint8_t)*s;
+-			*db++ = (uint8_t)(*s >> 8);
+-			*db++ = (uint8_t)(*s >> 16);
++	} else {
++		for (uint32_t y = 0; y < fHeight; y++) {
++			const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * srcStride);
++			volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++			uint32_t x = 0;
++
++			for (; x + 4 <= fWidth; x += 4, s += 4, d += 3) {
++				uint32_t p0 = s[0] & 0xffffff, p1 = s[1] & 0xffffff;
++				uint32_t p2 = s[2] & 0xffffff, p3 = s[3] & 0xffffff;
++				d[0] = p0 | p1 << 24;
++				d[1] = p1 >> 8 | p2 << 16;
++				d[2] = p2 >> 16 | p3 << 8;
++			}
++			volatile uint8_t *db = (volatile uint8_t *)d;
++			for (; x < fWidth; x++, s++) {
++				*db++ = (uint8_t)*s;
++				*db++ = (uint8_t)(*s >> 8);
++				*db++ = (uint8_t)(*s >> 16);
++			}
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -1561,6 +1595,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++#if defined(SLA_GIC_V2)
++	unsigned enabled_layers = 0;
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		if ((mask & (1u << layer)) && sweet_swap_surface(rec, fSwapIOS12, layer) != 0) {
++			enabled_layers++;
++		}
++	}
++	bool direct_panel_done = false;
++#endif
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = sweet_swap_surface(rec, fSwapIOS12, layer);
+ 		const uint8_t *a = sweet_swap_source(rec, fSwapIOS12, layer);
+@@ -1595,7 +1638,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 			void *cached = topaz_gpu_pool_cached_va(s->scanoutPhys, s->allocSize);
+ 			if (cached != NULL) {
+ 				/* GPU wrote via its WCOMB alias: invalidate CPU cache before reading */
++				uint64_t inv_before = mach_absolute_time();
+ 				sweet_dcache_flush((vm_offset_t)cached, (unsigned)round_page((vm_size_t)s->poolSize));
++				uint64_t inv_ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - inv_before, &inv_ns);
++				sweet_fps_inv_ns += inv_ns;
+ 				src = (uintptr_t)cached;
+ 			}
+ 		}
+@@ -1642,12 +1689,35 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
++#if defined(SLA_GIC_V2)
++		/*
++		 * SLA 1011: one full-screen 32-bpp surface straight to the 24-bpp panel.
++		 * The copy path staged it in fPixels (3.7 MB memcpy) and then packed fPixels
++		 * into the WCOMB panel; pack the surface's cached alias directly instead.
++		 */
++		if (src != 0 && bpe == 4 && enabled_layers == 1 && fPanelBpp == 3 && fPanel != 0 &&
++		    fFlip[0] == NULL && s->offset == 0 && sx == 0 && sy == 0 && dx == 0 && dy == 0 &&
++		    w == (int32_t)fWidth && h == (int32_t)fHeight) {
++			uint64_t flush_before = mach_absolute_time();
++			flushPanel((const uint8_t *)(src + s->offset), s->bytesPerRow);
++			uint64_t flush_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - flush_before, &flush_ns);
++			sweet_fps_flush_ns += flush_ns;
++			direct_panel_done = true;
++			s->release();
++			continue;
++		}
++#endif
+ 		if (src != 0 && bpe == 4) {
++			uint64_t copy_before = mach_absolute_time();
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
++			uint64_t copy_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - copy_before, &copy_ns);
++			sweet_fps_copy_ns += copy_ns;
+ 		}
+ 		s->release();
+ 	}
+@@ -1659,8 +1729,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 		sweet_fps_flip_ns += flip_ns;
+ 	}
+ #if defined(SLA_GIC_V2)
+-	else if (fPanelBpp == 3) {
+-		flushPanel((const uint8_t *)fPixels);
++	else if (fPanelBpp == 3 && !direct_panel_done) {
++		uint64_t flush_before = mach_absolute_time();
++		flushPanel((const uint8_t *)fPixels, fRowBytes);
++		uint64_t flush_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - flush_before, &flush_ns);
++		sweet_fps_flush_ns += flush_ns;
+ 	}
+ #endif
+ }
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 43f8f13..b0fb044 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -51,6 +51,7 @@ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ extern "C" void topaz_gpu_pool_free(uint64_t pa, uint64_t size);
+ extern "C" IOMemoryDescriptor *topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+ extern "C" void *topaz_gpu_pool_cached_va(uint64_t pa, uint64_t size);
++extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);   /* osfmk/arm/caches.c */
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -1169,8 +1170,19 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOMemoryDescriptor *md = pa != 0 ? topaz_gpu_pool_md(pa, s->allocSize) : NULL;
+ 		if (md != NULL) {
+ 			s->poolSize = take;
+-			for (uint64_t i = 0; i < take; i += 8) {
+-				*(volatile uint64_t *)((uint8_t *)va + i) = 0;
++			/*
++			 * Zero through the cached chunk alias and clean to memory: topaz_gpu_pool_alloc
++			 * returns the kernel write-combined alias, and zeroing 4 MB through it with
++			 * volatile stores stalled surface creation by tens of milliseconds per frame.
++			 */
++			void *cached = topaz_gpu_pool_cached_va(pa, take);
++			if (cached != NULL) {
++				bzero(cached, (size_t)take);
++				sweet_dcache_clean((vm_offset_t)(uintptr_t)cached, (unsigned)take);
++			} else {
++				for (uint64_t i = 0; i < take; i += 8) {
++					*(volatile uint64_t *)((uint8_t *)va + i) = 0;
++				}
+ 			}
+ 			s->memory = md;
+ 			s->gpuPool = true;
