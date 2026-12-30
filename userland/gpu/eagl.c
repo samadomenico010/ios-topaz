@@ -2852,6 +2852,53 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
 	glUseProgram(e->program);
 }
 
+/*
+ * A no-program, no-texture draw of a small quad at the bottom of the viewport is the iOS 12
+ * home indicator (iOS 12 CoreAnimation draws it with vertex colours and no shader/texture;
+ * the iOS 16 table shader path does not apply). Larger untextured draws are left undrawn as
+ * before, since they painted the whole screen white.
+ */
+static bool
+small_bottom_quad(struct eagl *e)
+{
+	GLint viewport[4] = { 0, 0, 0, 0 };
+	const uint8_t *base;
+	size_t stride;
+	float minx = 0, maxx = 0, miny = 0, maxy = 0;
+
+	if (e->arrays[0].pointer == NULL || e->arrays[0].type != 0x1406 || e->arrays[0].size < 2) {
+		return false;
+	}
+	glGetIntegerv(GL_VIEWPORT, viewport);
+	if (viewport[2] <= 0 || viewport[3] <= 0) {
+		return false;
+	}
+	base = e->arrays[0].pointer;
+	stride = e->arrays[0].stride ? (size_t)e->arrays[0].stride : (size_t)e->arrays[0].size * 4;
+	for (int i = 0; i < 4; i++) {
+		float v[2];
+
+		memcpy(v, base + (size_t)i * stride, sizeof(v));
+		if (i == 0) {
+			minx = maxx = v[0];
+			miny = maxy = v[1];
+		} else {
+			minx = v[0] < minx ? v[0] : minx;
+			maxx = v[0] > maxx ? v[0] : maxx;
+			miny = v[1] < miny ? v[1] : miny;
+			maxy = v[1] > maxy ? v[1] : maxy;
+		}
+	}
+	if (minx >= -1.01f && maxx <= 1.01f && miny >= -1.01f && maxy <= 1.01f) {
+		minx = (minx + 1.0f) * 0.5f * viewport[2];
+		maxx = (maxx + 1.0f) * 0.5f * viewport[2];
+		miny = (miny + 1.0f) * 0.5f * viewport[3];
+		maxy = (maxy + 1.0f) * 0.5f * viewport[3];
+	}
+	return maxx > minx && maxy > miny && (maxx - minx) <= viewport[2] * 0.6f &&
+	    (maxy - miny) <= viewport[3] * 0.08f && miny >= viewport[3] * 0.85f;
+}
+
 static bool
 plain_draw_begin(struct eagl *e, GLint enabled[4])
 {
@@ -2874,6 +2921,34 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	if (e->program != 0) {
 		return false;
 	}
+	/*
+	 * Sync the tracked 2D bindings with the real GL state and query unit 0/1 heights. Our
+	 * tracking can hold a texture id after CA deleted it; the actual binding is then 0 and
+	 * the device is drawing without textures (iOS 12 home indicator).
+	 */
+	{
+		GLint saved_unit = e->unit;
+
+		rows0 = rows1 = 0;
+		for (unsigned u = 0; u < 4; u++) {
+			GLint id = 0;
+
+			glActiveTexture(GL_TEXTURE0 + u);
+			glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &id);
+			e->bound[u] = (GLuint)id;
+			if (id != 0 && u < 2) {
+				GLint h = 0;
+
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+				if (u == 0) {
+					rows0 = h;
+				} else {
+					rows1 = h;
+				}
+			}
+		}
+		glActiveTexture(GL_TEXTURE0 + saved_unit);
+	}
 	if (vblur_on && reads_what_it_writes(e) && function_given[FUNCTION_VARIABLE_DOWNSAMPLE] != 0) {
 		static unsigned told;
 
@@ -2894,7 +2969,9 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	 * its own memory -- nothing -- and wrote that over everything: every launch image SpringBoard
 	 * keeps came out black, and with it the zoom that opens an application the first time.
 	 */
-	if (!plain_draws || (plain_draws == 1 && e->bound[0] == 0) || reads_what_it_writes(e) ||
+	bool untextured_bar = plain_draws == 1 && e->bound[0] == 0 && small_bottom_quad(e);
+
+	if (!plain_draws || (plain_draws == 1 && e->bound[0] == 0 && !untextured_bar) || reads_what_it_writes(e) ||
 	    (e->colour != 0 && e->colour == e->bound[0])) {
 		census_draw(e, function, CENSUS_NOT_DRAWN);
 		return false;
@@ -2989,17 +3066,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		return true;
 	}
-	if (e->bound[0] != 0) {
-		glActiveTexture(GL_TEXTURE0);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows0);
-	}
-	if (e->bound[1] != 0) {
-		glActiveTexture(GL_TEXTURE0 + 1);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows1);
-	}
-	if (e->bound[0] != 0 || e->bound[1] != 0) {
-		glActiveTexture(GL_TEXTURE0 + e->unit);
-	}
 	if (e->bound[0] != 0 && e->bound[1] != 0 && rows1 == 1 && rows0 != 1) {
 		table_on = 1;
 	} else if (e->bound[0] != 0 && e->bound[1] != 0 && rows0 == 1 && rows1 != 1) {
@@ -3050,8 +3116,14 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	if (eagl_tracing || e->plain_said < 8) {
 		const GLfloat *position = e->arrays[0].pointer, *where = e->arrays[2].pointer;
 		char units[320] = "";
+		char colour[96] = "";
 		size_t used = 0;
+		const float *col = e->arrays[1].pointer;
 
+		if (col != NULL && e->arrays[1].type == 0x1406) {
+			snprintf(colour, sizeof(colour), "; color %g %g %g %g", (double)col[0], (double)col[1], (double)col[2],
+			    (double)col[3]);
+		}
 		for (unsigned u = 0; u < 4 && used + 56 < sizeof(units); u++) {
 			GLint width = 0, height = 0, format = 0;
 
@@ -3067,9 +3139,10 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		glActiveTexture(GL_TEXTURE0 + e->unit);
 		e->plain_said++;
 		say("redwood-gl: a draw with no program, into framebuffer %u: units%s; rows 0:%d 1:%d, table_on %d; arrays %d %d %d; "
-		    "first corner %g %g, texture coordinates %g %g\n", e->framebuffer, units, rows0, rows1, table_on,
+		    "first corner %g %g, texture coordinates %g %g%s%s\n", e->framebuffer, units, rows0, rows1, table_on,
 		    enabled[0], enabled[1], enabled[2], position ? (double)position[0] : 0, position ? (double)position[1] : 0,
-		    where ? (double)where[0] : 0, where ? (double)where[1] : 0);
+		    where ? (double)where[0] : 0, where ? (double)where[1] : 0, untextured_bar ? "; untextured bottom bar" : "",
+		    colour);
 	}
 	return true;
 }
@@ -3297,6 +3370,11 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	EAGL_ENTER(e, 0x1e0);
 	clear_now(e);
 	for (GLsizei i = 0; i < n; i++) {
+		for (unsigned u = 0; u < 8; u++) {
+			if (e->bound[u] == textures[i]) {
+				e->bound[u] = 0;
+			}
+		}
 		image_forget(e, textures[i]);
 		vblur_forget(e, textures[i]);
 		group_forget(e, textures[i]);
