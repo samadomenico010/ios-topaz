@@ -67,6 +67,7 @@
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +249,11 @@ struct image {
 };
 
 struct eagl {
+	/* 32-byte header immediately before table: this is Apple's GLI context layout that
+	 * +[EAGLContext setCurrentContext:] stores in the thread slot (tpidrro_el0 + 240): the
+	 * EAGLContext id at +0, and the macro-context table (table[0] = context, entries by
+	 * OpenGLES slot offset) at +32. Apple's exported gl* stubs read it directly. */
+	void *gli_prefix[4];
 	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
 	id object;                      /* the EAGLContext */
 	struct redwood_gl *gl;
@@ -310,6 +316,7 @@ struct eagl {
 		GLsizei stride;
 		GLint size;
 		GLenum type;
+		GLboolean normalized;
 	} arrays[8];                    /* the vertex arrays, as given */
 	bool in_frame;
 	struct {                        /* what the line a frame gets with glframes=1 says (frame_end()) */
@@ -333,6 +340,9 @@ struct eagl {
 	unsigned plain_said;
 };
 
+_Static_assert(offsetof(struct eagl, table) - offsetof(struct eagl, gli_prefix) == 32,
+    "the GLI prefix must be exactly the 32 bytes Apple's GL stubs skip before table[0]");
+
 static unsigned trace_first, trace_last;        /* the frames whose calls are written down */
 static uint64_t trace_at;                       /* ... or the first frame from this time on (now_us()) */
 static unsigned trace_draws;                    /* ... or the first frame after one of so many draws */
@@ -351,7 +361,22 @@ static int trace_listed;                        /* the draw at hand is one of th
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
 static __thread struct eagl *current;
+static __thread id current_eagl;
+static BOOL (*orig_set_current)(id, SEL, id);
+static id (*orig_current)(id, SEL);
 static struct eagl *contexts[8];
+
+/* Apple's GL stubs load the current GLI context from the thread record at tpidrro_el0 + 240
+ * (masked to 8); it points at gli_prefix (table - 32): [x8 + 32] = table[0] (our struct eagl)
+ * and [x8 + 32 + slot] = table[slot]. */
+static inline void **
+thread_gli_slot(void)
+{
+	uint64_t thread;
+
+	__asm__ volatile("mrs %0, tpidrro_el0" : "=r"(thread));
+	return (void **)((thread & ~(uint64_t)7) + 240);
+}
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
@@ -2479,9 +2504,6 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
 	e->vblur_bound = true;
 	for (GLuint i = 0; i < 4; i++) {
 		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-		if (!enabled[i]) {
-			glEnableVertexAttribArray(i);
-		}
 	}
 	if (told++ < 4) {
 		const uint8_t *at = e->arrays[3].pointer;
@@ -2847,11 +2869,14 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		group_laid++;
 	}
+	/*
+	 * Do not force-enable attribute arrays CoreAnimation left disabled: for those GL uses
+	 * the current generic attribute value (glVertexAttrib4f / glColor4f), which is how the
+	 * iOS 12 home indicator supplies its colour while only attrib 0 is an array. Enabling
+	 * them here made the plain shader read stale pointers (garbage texcoords, invisible bar).
+	 */
 	for (GLuint i = 0; i < 3; i++) {
 		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-		if (!enabled[i]) {
-			glEnableVertexAttribArray(i);
-		}
 	}
 	return 1;
 }
@@ -2859,11 +2884,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 static void
 group_draw_end(struct eagl *e, const GLint enabled[4])
 {
-	for (GLuint i = 0; i < 3; i++) {
-		if (!enabled[i]) {
-			glDisableVertexAttribArray(i);
-		}
-	}
+	(void)enabled;
 	(e->group_blend ? glEnable : glDisable)(GL_BLEND);
 	glBlendFuncSeparate((GLenum)e->group_blend_func[0], (GLenum)e->group_blend_func[1], (GLenum)e->group_blend_func[2],
 	    (GLenum)e->group_blend_func[3]);
@@ -2880,11 +2901,13 @@ static bool
 small_bottom_quad(struct eagl *e)
 {
 	GLint viewport[4] = { 0, 0, 0, 0 };
+	GLint attr0 = 0;
 	const uint8_t *base;
 	size_t stride;
 	float minx = 0, maxx = 0, miny = 0, maxy = 0;
 
-	if (e->arrays[0].pointer == NULL || e->arrays[0].type != 0x1406 || e->arrays[0].size < 2) {
+	glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attr0);
+	if (!attr0 || e->arrays[0].pointer == NULL || e->arrays[0].type != 0x1406 || e->arrays[0].size < 2) {
 		return false;
 	}
 	glGetIntegerv(GL_VIEWPORT, viewport);
@@ -3060,9 +3083,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		for (GLuint i = 0; i < 3; i++) {
 			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-			if (!enabled[i]) {
-				glEnableVertexAttribArray(i);
-			}
 		}
 		return true;
 	}
@@ -3086,9 +3106,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		glUniform2fv(e->blur4_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
 			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-			if (!enabled[i]) {
-				glEnableVertexAttribArray(i);
-			}
 		}
 		return true;
 	}
@@ -3104,9 +3121,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		glUniform2fv(e->box_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
 			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-			if (!enabled[i]) {
-				glEnableVertexAttribArray(i);
-			}
 		}
 		return true;
 	}
@@ -3152,11 +3166,14 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		glUniformMatrix4fv(program == e->lookup ? e->lookup_matrix : e->lookup_reverse_matrix, 1, 0,
 		    e->matrix != NULL ? e->matrix : identity);
 	}
+	/*
+	 * Do not force-enable attribute arrays CoreAnimation left disabled: for those GL uses
+	 * the current generic attribute value (glVertexAttrib4f / glColor4f), which is how the
+	 * iOS 12 home indicator supplies its colour while only attrib 0 is an array. Enabling
+	 * them here made the plain shader read stale pointers (garbage texcoords, invisible bar).
+	 */
 	for (GLuint i = 0; i < 3; i++) {
 		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
-		if (!enabled[i]) {
-			glEnableVertexAttribArray(i);
-		}
 	}
 	if (eagl_tracing || e->plain_said < 8) {
 		const GLfloat *position = e->arrays[0].pointer, *where = e->arrays[2].pointer;
@@ -3164,7 +3181,15 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		char colour[96] = "";
 		size_t used = 0;
 		const float *col = e->arrays[1].pointer;
+		GLfloat current_colour[4] = { 0, 0, 0, 1 };
 
+		glGetVertexAttribfv(1, 0x8626 /* GL_CURRENT_VERTEX_ATTRIB */, current_colour);
+		if (untextured_bar) {
+			say("redwood-gl: bottom bar draw: en %d %d %d, generic colour %g %g %g %g, arr1 %#x/%d/%d; corner %g %g\n",
+			    enabled[0], enabled[1], enabled[2], (double)current_colour[0], (double)current_colour[1],
+			    (double)current_colour[2], (double)current_colour[3], e->arrays[1].type, e->arrays[1].size,
+			    (int)e->arrays[1].normalized, position ? (double)position[0] : 0, position ? (double)position[1] : 0);
+		}
 		if (col != NULL && e->arrays[1].type == 0x1406) {
 			snprintf(colour, sizeof(colour), "; color %g %g %g %g", (double)col[0], (double)col[1], (double)col[2],
 			    (double)col[3]);
@@ -3195,11 +3220,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 static void
 plain_draw_end(struct eagl *e, const GLint enabled[4])
 {
-	for (GLuint i = 0; i < 4; i++) {
-		if (!enabled[i]) {
-			glDisableVertexAttribArray(i);
-		}
-	}
+	(void)enabled;
 	if (e->vblur_bound) {
 		/* the textures of units 2 to 5 back as CoreAnimation had them */
 		for (unsigned k = 2; k < 6; k++) {
@@ -3274,6 +3295,7 @@ my_glVertexAttribPointer(void *context, GLuint index, GLint size, GLenum type, G
 		e->arrays[index].stride = stride;
 		e->arrays[index].size = size;
 		e->arrays[index].type = type;
+		e->arrays[index].normalized = normalized;
 	}
 	glVertexAttribPointer(index, size, type, normalized, stride, pointer);
 	EAGL_LEAVE(e, 0x1000);
@@ -3429,6 +3451,32 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	}
 	glDeleteTextures(n, textures);
 	EAGL_LEAVE(e, 0x1e0);
+}
+
+static void
+my_glColor4f(void *context, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x130);
+	if (eagl_tracing) {
+		eagl_trace("glColor4f(%g, %g, %g, %g) -> vertex_color\n", (double)red, (double)green, (double)blue, (double)alpha);
+	}
+	glVertexAttrib4f(1, red, green, blue, alpha);
+	EAGL_LEAVE(e, 0x130);
+}
+
+static void
+my_glColor4ub(void *context, GLubyte red, GLubyte green, GLubyte blue, GLubyte alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x160);
+	if (eagl_tracing) {
+		eagl_trace("glColor4ub(%u, %u, %u, %u) -> vertex_color\n", red, green, blue, alpha);
+	}
+	glVertexAttrib4f(1, red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f);
+	EAGL_LEAVE(e, 0x160);
 }
 
 static const GLubyte *
@@ -4024,6 +4072,16 @@ _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
 
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 
+static void
+set_eagl_private(id self, void *value)
+{
+	Ivar iv = class_getInstanceVariable(objc_getClass("EAGLContext"), "_private");
+
+	if (iv != NULL) {
+		*(void **)((char *)self + ivar_getOffset(iv)) = value;
+	}
+}
+
 static id
 my_initWithAPI_properties(id self, SEL selector, unsigned long api, id properties)
 {
@@ -4049,8 +4107,10 @@ my_initWithAPI_properties(id self, SEL selector, unsigned long api, id propertie
 	current = e;
 	e->object = self;
 	e->api = api;
+	e->gli_prefix[0] = (void *)self;            /* Apple's GLI header: the EAGLContext id */
 	e->table[0] = e;
 	eagl_fill_table(e->table);
+	set_eagl_private(self, (void *)&e->gli_prefix[0]);
 	contexts[place] = e;
 	say("redwood-gl: an OpenGL ES %lu context for EAGLContext, by %s: %s; %s; shaders %s\n", api, redwood_gl_library(),
 	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
@@ -4632,6 +4692,10 @@ my_dealloc(id self, SEL selector)
 	struct eagl *e = context_of(self);
 
 	if (e != NULL) {
+		if (current_eagl == self) {
+			current_eagl = nil;
+			*thread_gli_slot() = NULL;
+		}
 		say("redwood-gl: the context goes\n");
 		summary(e);
 		for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
@@ -4647,7 +4711,49 @@ my_dealloc(id self, SEL selector)
 		redwood_gl_destroy(e->gl);
 		free(e);
 	}
+	set_eagl_private(self, NULL);      /* Apple's -dealloc must not see our GLI header */
 	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, selector);
+}
+
+/* App-level GL calls reach Apple's exported gl* stubs, which dispatch through the GLI context
+ * in the thread slot (thread_gli_slot()). Replace the class methods so a context created here
+ * is bound to our table (and Mesa's context), which is what makes Minecraft's own glGetString,
+ * glVertexAttribPointer, glDrawArrays... use libOSMesa instead of Apple's GLES implementation. */
+static BOOL
+my_setCurrentContext(id cls, SEL selector, id context)
+{
+	struct eagl *e = context != nil ? context_of(context) : NULL;
+
+	if (context != nil && e == NULL) {
+		if (current != NULL) {
+			redwood_gl_make_current(NULL);
+			current = NULL;
+		}
+		current_eagl = nil;
+		*thread_gli_slot() = NULL;
+		return orig_set_current != NULL ? orig_set_current(cls, selector, context) : NO;
+	}
+	*thread_gli_slot() = e != NULL ? (void *)&e->gli_prefix[0] : NULL;
+	current_eagl = context;
+	if (e != NULL) {
+		if (!redwood_gl_make_current(e->gl)) {
+			return NO;
+		}
+		current = e;
+	} else if (current != NULL) {
+		redwood_gl_make_current(NULL);
+		current = NULL;
+	}
+	return YES;
+}
+
+static id
+my_currentContext(id cls, SEL selector)
+{
+	if (orig_current != NULL) {
+		return orig_current(cls, selector);
+	}
+	return current_eagl;
 }
 
 /* Does the display's driver wait for the GPU before it shows a surface (iokit/Kernel/MiniIOMobileFramebuffer.cpp)? */
@@ -4837,6 +4943,24 @@ install(void)
 			method_setImplementation(method, methods[i].ours);
 		}
 		replaced++;
+	}
+	{
+		Class meta = object_getClass((id)class);
+		Method m = class_getInstanceMethod(meta, sel_registerName("setCurrentContext:"));
+
+		if (m != NULL) {
+			orig_set_current = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)my_setCurrentContext);
+			say("redwood-gl: +[EAGLContext setCurrentContext:] (GLI thread slot) is ours\n");
+		} else {
+			say("redwood-gl: EAGLContext has no +setCurrentContext:\n");
+		}
+		m = class_getInstanceMethod(meta, sel_registerName("currentContext"));
+		if (m != NULL) {
+			orig_current = (id (*)(id, SEL))method_setImplementation(m, (IMP)my_currentContext);
+			say("redwood-gl: +[EAGLContext currentContext] is ours\n");
+		} else {
+			say("redwood-gl: EAGLContext has no +currentContext\n");
+		}
 	}
 	say("redwood-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), redwood_gl_library());
