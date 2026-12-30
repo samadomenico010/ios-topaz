@@ -9,9 +9,10 @@ Return c->cached + (pa - c->pa) for the cached alias (keep pa - c->base only
 for the old IOBMD fallback).
 
 ---
---- /tmp/opencode/topaz-1012.cpp	2026-12-30 16:16:05.723997939 +0100
-+++ out/qemu/replay-enodev/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-30 16:16:05.767997939 +0100
-@@ -523,7 +523,8 @@
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -523,7 +523,8 @@ topaz_gpu_pool_cached_va(uint64_t pa, uint64_t size)
  	struct sla_pool_chunk *c = sla_chunk_of(pa, size);
  	if (c != NULL) {
  		if (c->cached != NULL) {
