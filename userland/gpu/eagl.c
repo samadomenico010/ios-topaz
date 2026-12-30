@@ -59,6 +59,7 @@
  * every frame (see frame_end()).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
@@ -105,6 +106,13 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_TEXTURE_2D                   0x0de1
 #define GL_UNSIGNED_BYTE                0x1401
 #define GL_RGBA                         0x1908
+#define GL_RGBA4                        0x8056
+#define GL_RGB5_A1                      0x8057
+#define GL_RGBA8                        0x8058
+#define GL_RGB565                       0x8D62
+#define GL_RENDERBUFFER                 0x8D41
+#define GL_RENDERBUFFER_BINDING         0x8CA7
+#define GL_FRAMEBUFFER_BINDING          0x8CA6
 #define GL_VENDOR                       0x1f00
 #define GL_RENDERER                     0x1f01
 #define GL_VERSION                      0x1f02
@@ -250,8 +258,18 @@ struct eagl {
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
 	GLuint writer;                  /* ... and one to copy a frame into its surface with (blit_targets) */
+	id drawable;                    /* the CAEAGLLayer of renderbufferStorage:fromDrawable: */
+	GLuint drawable_renderbuffer;   /* the GL_RENDERBUFFER that got the drawable's storage */
+	GLsizei drawable_width, drawable_height;
+	GLenum drawable_format;
+	GLuint present_framebuffer;     /* a framebuffer of ours, to read a drawable renderbuffer back */
+	uint8_t *present_pixels;        /* bottom-up pixels read from it */
+	size_t present_bytes;
+	unsigned presents;
+	bool multi_threaded;
 	GLuint program;                 /* the one in use, as CoreAnimation has it */
 	GLuint plain, lookup, lookup_reverse;   /* programs of ours for when that is none (plain_draw_begin()) */
+	GLfloat plain_quad_matrix[16];  /* the home indicator's pixels made clip space (untextured bottom bar) */
 	GLint plain_matrix, plain_textured, lookup_matrix;
 	GLint lookup_reverse_matrix, lookup_reverse_table, lookup_reverse_behind;
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
@@ -2890,10 +2908,25 @@ small_bottom_quad(struct eagl *e)
 		}
 	}
 	if (minx >= -1.01f && maxx <= 1.01f && miny >= -1.01f && maxy <= 1.01f) {
+		/* already in clip space: identity */
+		static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+		memcpy(e->plain_quad_matrix, identity, sizeof(identity));
 		minx = (minx + 1.0f) * 0.5f * viewport[2];
 		maxx = (maxx + 1.0f) * 0.5f * viewport[2];
 		miny = (miny + 1.0f) * 0.5f * viewport[3];
 		maxy = (maxy + 1.0f) * 0.5f * viewport[3];
+	} else {
+		/* pixels, y down from the top: make clip space for the viewport being drawn into */
+		GLfloat sx = 2.0f / (GLfloat)viewport[2], sy = -2.0f / (GLfloat)viewport[3];
+
+		memset(e->plain_quad_matrix, 0, sizeof(e->plain_quad_matrix));
+		e->plain_quad_matrix[0] = sx;
+		e->plain_quad_matrix[5] = sy;
+		e->plain_quad_matrix[10] = 1.0f;
+		e->plain_quad_matrix[12] = -1.0f - sx * (GLfloat)viewport[0];
+		e->plain_quad_matrix[13] = 1.0f - sy * (GLfloat)viewport[1];
+		e->plain_quad_matrix[15] = 1.0f;
 	}
 	return maxx > minx && maxy > miny && (maxx - minx) <= viewport[2] * 0.6f &&
 	    (maxy - miny) <= viewport[3] * 0.08f && miny >= viewport[3] * 0.85f;
@@ -3112,7 +3145,8 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	census_draw(e, function, table_on ? CENSUS_TABLE : CENSUS_PLAIN);
 	glUseProgram(program);
 	if (program == e->plain) {
-		glUniformMatrix4fv(e->plain_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+		glUniformMatrix4fv(e->plain_matrix, 1, 0,
+		    untextured_bar ? e->plain_quad_matrix : e->matrix != NULL ? e->matrix : identity);
 		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
 	} else {
 		glUniformMatrix4fv(program == e->lookup ? e->lookup_matrix : e->lookup_reverse_matrix, 1, 0,
@@ -3991,13 +4025,16 @@ _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 
 static id
-my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
+my_initWithAPI_properties(id self, SEL selector, unsigned long api, id properties)
 {
 	struct eagl *e;
 	unsigned place;
 
 	(void)selector;
 	(void)properties;
+	if (context_of(self) != NULL) {
+		return self;
+	}
 	for (place = 0; place < sizeof(contexts) / sizeof(contexts[0]) && contexts[place] != NULL; place++) {
 	}
 	if (api < 2 || api > 3 || place == sizeof(contexts) / sizeof(contexts[0]) || (e = calloc(1, sizeof(*e))) == NULL) {
@@ -4015,10 +4052,78 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	contexts[place] = e;
-	say("redwood-gl: an OpenGL ES %lu context for CoreAnimation, by %s: %s; %s; shaders %s\n", api, redwood_gl_library(),
+	say("redwood-gl: an OpenGL ES %lu context for EAGLContext, by %s: %s; %s; shaders %s\n", api, redwood_gl_library(),
 	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
 	    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
 	return self;
+}
+
+static id
+my_init(id self, SEL selector)
+{
+	return my_initWithAPI_properties(self, selector, 2, nil);
+}
+
+static id
+my_initWithAPI(id self, SEL selector, unsigned long api)
+{
+	return my_initWithAPI_properties(self, selector, api, nil);
+}
+
+static id
+my_initWithAPI_sharegroup(id self, SEL selector, unsigned long api, id sharegroup)
+{
+	(void)sharegroup;
+	return my_initWithAPI_properties(self, selector, api, nil);
+}
+
+static id
+my_initWithAPI_sharedWithCompute(id self, SEL selector, unsigned long api, BOOL shared)
+{
+	(void)shared;
+	return my_initWithAPI_properties(self, selector, api, nil);
+}
+
+static id
+my_commonInitWithAPI(id self, SEL selector, unsigned long api, id properties)
+{
+	return my_initWithAPI_properties(self, selector, api, properties);
+}
+
+static void
+my_setMultiThreaded(id self, SEL selector, BOOL multi_threaded)
+{
+	struct eagl *e = context_of(self);
+
+	(void)selector;
+	if (e != NULL) {
+		e->multi_threaded = multi_threaded;
+	}
+}
+
+static BOOL
+my_isMultiThreaded(id self, SEL selector)
+{
+	struct eagl *e = context_of(self);
+
+	(void)selector;
+	return e != NULL && e->multi_threaded;
+}
+
+static id
+my_debugLabel(id self, SEL selector)
+{
+	(void)self;
+	(void)selector;
+	return nil;
+}
+
+static void
+my_setDebugLabel(id self, SEL selector, id label)
+{
+	(void)self;
+	(void)selector;
+	(void)label;
 }
 
 static unsigned long
@@ -4056,9 +4161,29 @@ my_sharegroup(id self, SEL selector)
 static unsigned long
 my_setParameter(id self, SEL selector, unsigned parameter, const int32_t *values)
 {
+	static unsigned said;
+
 	(void)self;
 	(void)selector;
-	say("redwood-gl: -setParameter:%#x to:%d: noted\n", parameter, values ? values[0] : 0);
+	if (said++ < 8) {
+		say("redwood-gl: -setParameter:%#x to:%d: noted\n", parameter, values ? values[0] : 0);
+	}
+	return 0;
+}
+
+static unsigned long
+my_getParameter(id self, SEL selector, unsigned parameter, int32_t *values)
+{
+	static unsigned said;
+
+	(void)self;
+	(void)selector;
+	if (values != NULL) {
+		values[0] = 0;
+	}
+	if (said++ < 8) {
+		say("redwood-gl: -getParameter:%#x to:%p: 0\n", parameter, (void *)values);
+	}
 	return 0;
 }
 
@@ -4069,6 +4194,320 @@ my_getMacroContextPrivate(id self, SEL selector)
 
 	(void)selector;
 	return e ? e->table : NULL;
+}
+
+/* Make the calling thread's context this one, without the call counting or error check of eagl_enter(). */
+static bool
+drawable_context(struct eagl *e, const char *where)
+{
+	if (current != e) {
+		if (!redwood_gl_make_current(e->gl)) {
+			say("redwood-gl: %s: the context cannot be made this thread's\n", where);
+			return false;
+		}
+		current = e;
+	}
+	return true;
+}
+
+/*
+ * -[EAGLContext renderbufferStorage:fromDrawable:]. An application's EAGL drawable is a GL_RENDERBUFFER
+ * that is made the size of the layer (its bounds times its contentsScale); what is drawn into it is
+ * read back when the application presents it. Mesa's off-screen context renders into ordinary
+ * renderbuffers, so the application's own framebuffers work as they are.
+ */
+static BOOL
+my_renderbufferStorage(id self, SEL selector, unsigned long target, id drawable)
+{
+	static const GLenum formats[] = { GL_RGBA8, GL_RGBA4, GL_RGB5_A1, GL_RGB565 };
+	static unsigned told;
+	struct eagl *e = context_of(self);
+	CGRect bounds;
+	double scale;
+	GLint renderbuffer = 0;
+	GLsizei width, height;
+	GLenum chosen = 0;
+
+	(void)selector;
+	if (e == NULL) {
+		return NO;
+	}
+	if (!drawable_context(e, "-renderbufferStorage:fromDrawable:")) {
+		return NO;
+	}
+	glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+	if (drawable == nil || renderbuffer == 0) {
+		if (told++ < 8) {
+			say("redwood-gl: -renderbufferStorage:%#lx fromDrawable:%p: no drawable or renderbuffer (binding %d)\n", target,
+			    (void *)drawable, renderbuffer);
+		}
+		return NO;
+	}
+	bounds = ((CGRect (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("bounds"));
+	scale = ((double (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("contentsScale"));
+	if (!(scale > 0.0) || scale > 8.0) {
+		scale = 1.0;
+	}
+	width = (GLsizei)(bounds.size.width * scale + 0.5);
+	height = (GLsizei)(bounds.size.height * scale + 0.5);
+	if (width < 1 || height < 1) {
+		if (told++ < 8) {
+			say("redwood-gl: -renderbufferStorage:%#lx fromDrawable:%p (%s): bounds %g x %g, scale %g: nothing to store\n",
+			    target, (void *)drawable, object_getClassName(drawable), bounds.size.width, bounds.size.height, scale);
+		}
+		return NO;
+	}
+	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+		while (glGetError() != 0) {
+		}
+		glRenderbufferStorage(GL_RENDERBUFFER, formats[i], width, height);
+		if (glGetError() == 0) {
+			chosen = formats[i];
+			break;
+		}
+	}
+	if (chosen == 0) {
+		if (told++ < 8) {
+			say("redwood-gl: -renderbufferStorage: renderbuffer %d of %d x %d: no colour format accepted\n", renderbuffer, width,
+			    height);
+		}
+		return NO;
+	}
+	e->drawable = drawable;
+	e->drawable_renderbuffer = (GLuint)renderbuffer;
+	e->drawable_width = width;
+	e->drawable_height = height;
+	e->drawable_format = chosen;
+	if (told++ < 8) {
+		say("redwood-gl: -renderbufferStorage:%#lx fromDrawable:%p (%s): %g x %g at scale %g -> %d x %d, renderbuffer %d, format "
+		    "%#x%s\n", target, (void *)drawable, object_getClassName(drawable), bounds.size.width, bounds.size.height, scale,
+		    width, height, renderbuffer, chosen, chosen == GL_RGBA8 ? "" : " (RGBA8 not accepted)");
+	}
+	return YES;
+}
+
+/*
+ * -[EAGLContext presentRenderbuffer:]. Read the drawable renderbuffer back, turn it the right way up
+ * (OpenGL's first row is the bottom), make a CGImage of it and hand that to the layer as its contents.
+ * CoreAnimation (the window server, backboardd) then lays that picture out like any other layer's.
+ */
+static void
+release_drawable_pixels(void *info, const void *data, size_t size)
+{
+	(void)info;
+	(void)size;
+	free((void *)data);
+}
+
+static BOOL
+my_presentRenderbuffer(id self, SEL selector, unsigned long target)
+{
+	static CGColorSpaceRef space;
+	static int bgra_reads = -1;
+	static unsigned told;
+	struct eagl *e = context_of(self);
+	id layer;
+	GLint renderbuffer = 0, saved_framebuffer = 0, pack_row = 0, pack_align = 4;
+	GLenum status;
+	GLsizei width, height;
+	size_t row, bytes;
+	uint8_t *pixels, *flipped;
+	CGDataProviderRef provider;
+	CGImageRef image;
+	Class transaction;
+	bool have_pixels = false;
+
+	(void)selector;
+	if (e == NULL) {
+		return NO;
+	}
+	if (!drawable_context(e, "-presentRenderbuffer:")) {
+		return NO;
+	}
+	layer = e->drawable;
+	glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+	if (renderbuffer == 0) {
+		renderbuffer = (GLint)e->drawable_renderbuffer;
+	}
+	width = e->drawable_width;
+	height = e->drawable_height;
+	if (layer == nil || renderbuffer == 0 || width < 1 || height < 1) {
+		if (told++ < 8) {
+			say("redwood-gl: -presentRenderbuffer:%#lx: no drawable (layer %p, renderbuffer %d, %d x %d)\n", target, (void *)layer,
+			    renderbuffer, width, height);
+		}
+		return NO;
+	}
+	row = (size_t)width * 4;
+	bytes = row * (size_t)height;
+	if (e->present_bytes < bytes) {
+		uint8_t *grown = realloc(e->present_pixels, bytes);
+
+		if (grown == NULL) {
+			return NO;
+		}
+		e->present_pixels = grown;
+		e->present_bytes = bytes;
+	}
+	pixels = e->present_pixels;
+	glFinish();
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved_framebuffer);
+	glGetIntegerv(GL_PACK_ROW_LENGTH, &pack_row);
+	glGetIntegerv(GL_PACK_ALIGNMENT, &pack_align);
+	if (e->present_framebuffer == 0) {
+		glGenFramebuffers(1, &e->present_framebuffer);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, e->present_framebuffer);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, (GLuint)renderbuffer);
+	status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	if (status != GL_FRAMEBUFFER_COMPLETE) {
+		glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)saved_framebuffer);
+		if (told++ < 8) {
+			say("redwood-gl: -presentRenderbuffer: renderbuffer %d is not a complete framebuffer (%#x)\n", renderbuffer, status);
+		}
+		return NO;
+	}
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	if (bgra_reads != 0) {
+		while (glGetError() != 0) {
+		}
+		glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
+		if (glGetError() == 0) {
+			bgra_reads = 1;
+			have_pixels = true;
+		} else if (bgra_reads < 0) {
+			bgra_reads = 0;
+		}
+	}
+	if (!have_pixels) {
+		while (glGetError() != 0) {
+		}
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		if (glGetError() == 0) {
+			have_pixels = true;
+		}
+	}
+	glPixelStorei(GL_PACK_ROW_LENGTH, pack_row);
+	glPixelStorei(GL_PACK_ALIGNMENT, pack_align);
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)saved_framebuffer);
+	if (!have_pixels) {
+		if (told++ < 8) {
+			say("redwood-gl: -presentRenderbuffer: reading renderbuffer %d (%d x %d) back failed\n", renderbuffer, width, height);
+		}
+		return NO;
+	}
+	if ((flipped = malloc(bytes)) == NULL) {
+		return NO;
+	}
+	if (bgra_reads > 0) {
+		for (GLsizei y = 0; y < height; y++) {
+			memcpy(flipped + row * (size_t)y, pixels + row * (size_t)(height - 1 - y), row);
+		}
+	} else {
+		for (GLsizei y = 0; y < height; y++) {
+			const uint32_t *from = (const uint32_t *)(pixels + row * (size_t)(height - 1 - y));
+			uint32_t *to = (uint32_t *)(flipped + row * (size_t)y);
+
+			for (GLsizei x = 0; x < width; x++) {
+				uint32_t pixel = from[x];
+
+				to[x] = (pixel & 0xff00ff00u) | ((pixel & 0xffu) << 16) | ((pixel >> 16) & 0xffu) | 0xff000000u;
+			}
+		}
+	}
+	if (space == NULL) {
+		space = CGColorSpaceCreateDeviceRGB();
+	}
+	if (space == NULL || (provider = CGDataProviderCreateWithData(NULL, flipped, bytes, release_drawable_pixels)) == NULL) {
+		free(flipped);
+		return NO;
+	}
+	image = CGImageCreate((size_t)width, (size_t)height, 8, 32, row, space,
+	    (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little), provider, NULL, false, kCGRenderingIntentDefault);
+	CGDataProviderRelease(provider);
+	if (image == NULL) {
+		if (told++ < 8) {
+			say("redwood-gl: -presentRenderbuffer: no CGImage of %d x %d\n", width, height);
+		}
+		return NO;
+	}
+	transaction = objc_getClass("CATransaction");
+	if (transaction != Nil) {
+		((void (*)(id, SEL))objc_msgSend)((id)transaction, sel_registerName("begin"));
+		((void (*)(id, SEL, BOOL))objc_msgSend)((id)transaction, sel_registerName("setDisableActions:"), YES);
+	}
+	((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)image);
+	if (transaction != Nil) {
+		((void (*)(id, SEL))objc_msgSend)((id)transaction, sel_registerName("commit"));
+	}
+	e->presents++;
+	if (told++ < 8 || e->presents % 300 == 0) {
+		size_t lit = 0;
+
+		for (size_t at = 0; at < bytes; at += 64) {
+			lit += flipped[at] != 0;
+		}
+		say("redwood-gl: -presentRenderbuffer:%#lx: renderbuffer %d, %d x %d to layer %p (%s), frame %u; %zu of %zu sampled bytes "
+		    "not zero%s\n", target, renderbuffer, width, height, (void *)layer, object_getClassName(layer), e->presents, lit,
+		    bytes / 64, bgra_reads > 0 ? " (BGRA read)" : " (RGBA read, swapped)");
+	}
+	CGImageRelease(image);
+	return YES;
+}
+
+static BOOL
+my_presentRenderbuffer_after(id self, SEL selector, unsigned long target, double minimum_duration)
+{
+	(void)minimum_duration;
+	return my_presentRenderbuffer(self, selector, target);
+}
+
+static BOOL
+my_presentRenderbuffer_atTime(id self, SEL selector, unsigned long target, double time)
+{
+	(void)time;
+	return my_presentRenderbuffer(self, selector, target);
+}
+
+static void
+my_sendNotification(id self, SEL selector, unsigned notification, unsigned transaction, unsigned layer)
+{
+	(void)self;
+	(void)selector;
+	(void)notification;
+	(void)transaction;
+	(void)layer;
+}
+
+static void
+my_swapNotification(id self, SEL selector, void *framebuffer, unsigned transaction, unsigned layer)
+{
+	(void)self;
+	(void)selector;
+	(void)framebuffer;
+	(void)transaction;
+	(void)layer;
+}
+
+static BOOL
+my_setBlockFence(id self, SEL selector, id block, id queue)
+{
+	(void)self;
+	(void)selector;
+	(void)block;
+	(void)queue;
+	return YES;
+}
+
+static BOOL my_texImageIOSurface(id, SEL, IOSurfaceRef, unsigned long, unsigned long, GLsizei, GLsizei, unsigned long,
+    unsigned long, uint32_t, BOOL);
+
+static BOOL
+my_texImageIOSurface_noinvert(id self, SEL selector, IOSurfaceRef surface, unsigned long target, unsigned long internal,
+    GLsizei width, GLsizei height, unsigned long format, unsigned long type, uint32_t plane)
+{
+	return my_texImageIOSurface(self, selector, surface, target, internal, width, height, format, type, plane, NO);
 }
 
 /* (the types are the method's own: the last three arrive on the stack, where sizes matter) */
@@ -4204,6 +4643,7 @@ my_dealloc(id self, SEL selector)
 			redwood_gl_make_current(NULL);
 			current = NULL;
 		}
+		free(e->present_pixels);
 		redwood_gl_destroy(e->gl);
 		free(e);
 	}
@@ -4237,11 +4677,30 @@ install(void)
 		const char *name;
 		IMP ours;
 	} methods[] = {
-		{ "initWithAPI:properties:", (IMP)my_initWithAPI },
+		{ "initWithAPI:properties:", (IMP)my_initWithAPI_properties },
+		{ "initWithAPI:", (IMP)my_initWithAPI },
+		{ "initWithAPI:sharegroup:", (IMP)my_initWithAPI_sharegroup },
+		{ "initWithAPI:sharedWithCompute:", (IMP)my_initWithAPI_sharedWithCompute },
+		{ "commonInitWithAPI:properties:", (IMP)my_commonInitWithAPI },
+		{ "init", (IMP)my_init },
 		{ "API", (IMP)my_API },
 		{ "sharegroup", (IMP)my_sharegroup },
 		{ "setParameter:to:", (IMP)my_setParameter },
+		{ "getParameter:to:", (IMP)my_getParameter },
 		{ "getMacroContextPrivate", (IMP)my_getMacroContextPrivate },
+		{ "GetMacroContextPrivate", (IMP)my_getMacroContextPrivate },
+		{ "setMultiThreaded:", (IMP)my_setMultiThreaded },
+		{ "isMultiThreaded", (IMP)my_isMultiThreaded },
+		{ "debugLabel", (IMP)my_debugLabel },
+		{ "setDebugLabel:", (IMP)my_setDebugLabel },
+		{ "renderbufferStorage:fromDrawable:", (IMP)my_renderbufferStorage },
+		{ "presentRenderbuffer:", (IMP)my_presentRenderbuffer },
+		{ "presentRenderbuffer:afterMinimumDuration:", (IMP)my_presentRenderbuffer_after },
+		{ "presentRenderbuffer:atTime:", (IMP)my_presentRenderbuffer_atTime },
+		{ "sendNotification:forTransaction:onLayer:", (IMP)my_sendNotification },
+		{ "swapNotification:forTransaction:onLayer:", (IMP)my_swapNotification },
+		{ "setBlockFence:onQueue:", (IMP)my_setBlockFence },
+		{ "texImageIOSurface:target:internalFormat:width:height:format:type:plane:", (IMP)my_texImageIOSurface_noinvert },
 		{ "texImageIOSurface:target:internalFormat:width:height:format:type:plane:invert:", (IMP)my_texImageIOSurface },
 		{ "attachImage:toCoreSurface:invertedRender:", (IMP)my_attachImage },
 		{ "dealloc", (IMP)my_dealloc },

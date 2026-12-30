@@ -138,7 +138,7 @@ python3 "$GPU/mkeagl.py" "$GPU/eagl_slots.txt" "$W/out/gl.xml" "$W/out/exported-
 "$CC" -target arm64-apple-ios12.0 -isysroot "$SDK" -O2 -dynamiclib \
 	-install_name /usr/lib/libredwood-gl.dylib \
 	-I"$W/out" -I"$GPU" \
-	-framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+	-framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
 	-o "$W/out/libredwood-gl.dylib" "$GPU/eagl.c" "$GPU/gl_osmesa.c" "$W/out/libOSMesa.8.dylib"
 
 # ---- standalone GPU draw/readback self-test
