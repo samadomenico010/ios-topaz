@@ -2931,15 +2931,26 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 
 		rows0 = rows1 = 0;
 		for (unsigned u = 0; u < 4; u++) {
-			GLint id = 0;
+			GLint id = 0, w = 0, h = 0;
 
 			glActiveTexture(GL_TEXTURE0 + u);
 			glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &id);
+			/*
+			 * A deleted texture name left bound is recreated empty: the binding is
+			 * nonzero but width/height/format are 0. Treat it as no texture so the
+			 * plain shader does not sample an incomplete texture and the iOS 12
+			 * home-indicator fallback (bound[0] == 0) can draw its vertex-coloured
+			 * bottom quad.
+			 */
+			if (id != 0) {
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+				if (w == 0 || h == 0) {
+					id = 0;
+				}
+			}
 			e->bound[u] = (GLuint)id;
 			if (id != 0 && u < 2) {
-				GLint h = 0;
-
-				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
 				if (u == 0) {
 					rows0 = h;
 				} else {
