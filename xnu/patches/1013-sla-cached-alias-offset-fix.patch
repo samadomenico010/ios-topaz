@@ -1,0 +1,23 @@
+From: topaz
+Subject: [PATCH] sla: fix cached pool alias alignment adjustment (1012 double-added ajust)
+
+1012 stored c->cached = cached_map + ajust (where ajust = c->pa - c->base) and
+then topaz_gpu_pool_cached_va() added (pa - c->base), adding ajust twice and
+shifting every cached CPU read by the chunk's 64 KiB alignment padding. present()
+then scanned the display surface from the wrong offset (image shifted left).
+Return c->cached + (pa - c->pa) for the cached alias (keep pa - c->base only
+for the old IOBMD fallback).
+
+---
+--- /tmp/opencode/topaz-1012.cpp	2026-12-30 16:16:05.723997939 +0100
++++ out/qemu/replay-enodev/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-30 16:16:05.767997939 +0100
+@@ -523,7 +523,8 @@
+ 	struct sla_pool_chunk *c = sla_chunk_of(pa, size);
+ 	if (c != NULL) {
+ 		if (c->cached != NULL) {
+-			va = (void *)(c->cached + (pa - c->base));
++			/* c->cached already includes the 64 KiB alignment (c->pa - c->base) */
++			va = (void *)(c->cached + (pa - c->pa));
+ 		} else if (c->md != NULL) {
+ 			va = (void *)((uint8_t *)c->md->getBytesNoCopy() + (pa - c->base));
+ 		}
